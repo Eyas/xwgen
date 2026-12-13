@@ -271,6 +271,7 @@ func (b *wordBucket) countPref(bs []uint64, firstNZ, lastNZ int) int {
 type Words struct {
 	bucket    *wordBucket
 	bits      []uint64
+	inline    [4]uint64 // avoids a separate heap allocation when lastNZ < len(inline)
 	count     int
 	prefCount int
 	firstNZ   int
@@ -317,6 +318,33 @@ func MakeWords(allWords []string, obscureIdx int, numLetters int) PossibleLines 
 		firstNZ:   0,
 		lastNZ:    b.numChunks - 1,
 	}
+}
+
+func makeWordsFromBuf(b *wordBucket, buf []uint64, count, firstNZ, lastNZ int) PossibleLines {
+	if count == 0 {
+		return MakeImpossible(b.wordLen)
+	}
+	if count == 1 {
+		idx := (firstNZ << 6) + bits.TrailingZeros64(buf[firstNZ])
+		w := b.words[idx]
+		return MakeDefinite(ConcreteLine{Line: []rune(w), Words: []string{w}})
+	}
+	w := &Words{
+		bucket:    b,
+		count:     count,
+		prefCount: b.countPref(buf, firstNZ, lastNZ),
+		firstNZ:   firstNZ,
+		lastNZ:    lastNZ,
+	}
+	if lastNZ < len(w.inline) {
+		copy(w.inline[firstNZ:lastNZ+1], buf[firstNZ:lastNZ+1])
+		w.bits = w.inline[:lastNZ+1]
+	} else {
+		dst := make([]uint64, lastNZ+1)
+		copy(dst[firstNZ:lastNZ+1], buf[firstNZ:lastNZ+1])
+		w.bits = dst
+	}
+	return w
 }
 
 func makeWordsFromBitset(b *wordBucket, bs []uint64, count, firstNZ, lastNZ int) PossibleLines {
@@ -536,17 +564,7 @@ func (w *Words) FilterAny(constraint *CharSet, index int) PossibleLines {
 	if !changed {
 		return w
 	}
-	if count == 0 {
-		return MakeImpossible(w.bucket.wordLen)
-	}
-	if count == 1 {
-		idx := (newFirst << 6) + bits.TrailingZeros64(buf[newFirst])
-		word := w.bucket.words[idx]
-		return MakeDefinite(ConcreteLine{Line: []rune(word), Words: []string{word}})
-	}
-	dst := make([]uint64, newLast+1)
-	copy(dst[newFirst:newLast+1], buf[newFirst:newLast+1])
-	return makeWordsFromBitset(w.bucket, dst, count, newFirst, newLast)
+	return makeWordsFromBuf(w.bucket, buf, count, newFirst, newLast)
 }
 
 func (w *Words) Filter(constraint rune, index int) PossibleLines {
@@ -589,17 +607,7 @@ func (w *Words) Filter(constraint rune, index int) PossibleLines {
 	if !changed {
 		return w
 	}
-	if count == 0 {
-		return MakeImpossible(w.bucket.wordLen)
-	}
-	if count == 1 {
-		idx := (newFirst << 6) + bits.TrailingZeros64(buf[newFirst])
-		word := w.bucket.words[idx]
-		return MakeDefinite(ConcreteLine{Line: []rune(word), Words: []string{word}})
-	}
-	dst := make([]uint64, newLast+1)
-	copy(dst[newFirst:newLast+1], buf[newFirst:newLast+1])
-	return makeWordsFromBitset(w.bucket, dst, count, newFirst, newLast)
+	return makeWordsFromBuf(w.bucket, buf, count, newFirst, newLast)
 }
 
 func (w *Words) RemoveWordOptions(words []string) PossibleLines {
@@ -1428,6 +1436,7 @@ func (b *BlockBetween) String() string {
 // Compound represents a union of multiple sets of possible lines.
 type Compound struct {
 	possibilities []PossibleLines
+	inline        [8]PossibleLines // avoids a separate slice allocation when len <= len(inline)
 	numLetters    int
 	maxPoss       int64
 	prefPoss      int64
@@ -1447,13 +1456,21 @@ func newCompound(possibilities []PossibleLines, numLetters int) *Compound {
 	if minB == math.MaxInt {
 		minB = 0
 	}
-	return &Compound{
-		possibilities: possibilities,
-		numLetters:    numLetters,
-		maxPoss:       maxP,
-		prefPoss:      prefP,
-		minBlocks:     minB,
+	c := &Compound{
+		numLetters: numLetters,
+		maxPoss:    maxP,
+		prefPoss:   prefP,
+		minBlocks:  minB,
 	}
+	if len(possibilities) <= len(c.inline) {
+		copy(c.inline[:], possibilities)
+		c.possibilities = c.inline[:len(possibilities)]
+	} else {
+		dst := make([]PossibleLines, len(possibilities))
+		copy(dst, possibilities)
+		c.possibilities = dst
+	}
+	return c
 }
 
 func MakeCompound(possibilities []PossibleLines, numLetters int) PossibleLines {
@@ -1489,7 +1506,13 @@ func MakeCompound(possibilities []PossibleLines, numLetters int) PossibleLines {
 		if length == 0 {
 			return MakeImpossible(numLetters)
 		}
-		flat := make([]PossibleLines, 0, length)
+		var stackBuf [32]PossibleLines
+		var flat []PossibleLines
+		if length <= len(stackBuf) {
+			flat = stackBuf[:0]
+		} else {
+			flat = make([]PossibleLines, 0, length)
+		}
 		for _, p := range possibilities {
 			if isImpossible(p) {
 				continue
@@ -1517,6 +1540,7 @@ func (c *Compound) FilterMaxBlocks(maxBlocks int) PossibleLines {
 	if maxBlocks < c.minBlocks {
 		return MakeImpossible(c.numLetters)
 	}
+	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
@@ -1526,7 +1550,11 @@ func (c *Compound) FilterMaxBlocks(maxBlocks int) PossibleLines {
 				continue
 			}
 			changed = true
-			filtered = make([]PossibleLines, i, len(c.possibilities))
+			if len(c.possibilities) <= len(stackBuf) {
+				filtered = stackBuf[:i]
+			} else {
+				filtered = make([]PossibleLines, i, len(c.possibilities))
+			}
 			copy(filtered, c.possibilities[:i])
 		}
 		if !isImpossible(f) {
@@ -1571,6 +1599,7 @@ func (c *Compound) FilterAny(constraint *CharSet, index int) PossibleLines {
 	if constraint.IsFull() {
 		return c
 	}
+	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
@@ -1580,7 +1609,11 @@ func (c *Compound) FilterAny(constraint *CharSet, index int) PossibleLines {
 				continue
 			}
 			changed = true
-			filtered = make([]PossibleLines, i, len(c.possibilities))
+			if len(c.possibilities) <= len(stackBuf) {
+				filtered = stackBuf[:i]
+			} else {
+				filtered = make([]PossibleLines, i, len(c.possibilities))
+			}
 			copy(filtered, c.possibilities[:i])
 		}
 		if !isImpossible(f) {
@@ -1594,6 +1627,7 @@ func (c *Compound) FilterAny(constraint *CharSet, index int) PossibleLines {
 }
 
 func (c *Compound) Filter(constraint rune, index int) PossibleLines {
+	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
@@ -1603,7 +1637,11 @@ func (c *Compound) Filter(constraint rune, index int) PossibleLines {
 				continue
 			}
 			changed = true
-			filtered = make([]PossibleLines, i, len(c.possibilities))
+			if len(c.possibilities) <= len(stackBuf) {
+				filtered = stackBuf[:i]
+			} else {
+				filtered = make([]PossibleLines, i, len(c.possibilities))
+			}
 			copy(filtered, c.possibilities[:i])
 		}
 		if !isImpossible(f) {
@@ -1617,6 +1655,7 @@ func (c *Compound) Filter(constraint rune, index int) PossibleLines {
 }
 
 func (c *Compound) RemoveWordOptions(words []string) PossibleLines {
+	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
@@ -1626,8 +1665,11 @@ func (c *Compound) RemoveWordOptions(words []string) PossibleLines {
 				continue
 			}
 			changed = true
-			// Allocate a fresh slice so we never overwrite c.possibilities' backing array.
-			filtered = make([]PossibleLines, i, len(c.possibilities))
+			if len(c.possibilities) <= len(stackBuf) {
+				filtered = stackBuf[:i]
+			} else {
+				filtered = make([]PossibleLines, i, len(c.possibilities))
+			}
 			copy(filtered, c.possibilities[:i])
 		}
 		if !isImpossible(f) {

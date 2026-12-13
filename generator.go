@@ -106,13 +106,19 @@ func (g *Generator) PossibleGrids(ctx context.Context) iter.Seq[Grid] {
 			rng = rand.New(rand.NewPCG(0, 0))
 		}
 
+		minWordLen := 3
+		if g.MinWordLength != nil && *g.MinWordLength > 0 {
+			minWordLen = *g.MinWordLength
+		}
+
 		runner := &cspRunner{
-			n:         n,
-			maxBlocks: (n * n * maxBlockPercent) / 100,
-			rng:       rng,
-			rowW:      make([]float64, n),
-			colW:      make([]float64, n),
-			seen:      make(map[string]struct{}),
+			n:          n,
+			minWordLen: minWordLen,
+			maxBlocks:  (n * n * maxBlockPercent) / 100,
+			rng:        rng,
+			rowW:       make([]float64, n),
+			colW:       make([]float64, n),
+			seen:       make(map[string]struct{}),
 		}
 		for i := range n {
 			runner.rowW[i] = 1.0
@@ -192,9 +198,10 @@ func (s *cspState) clone() *cspState {
 }
 
 type cspRunner struct {
-	n         int
-	maxBlocks int
-	rng       *rand.Rand
+	n          int
+	minWordLen int
+	maxBlocks  int
+	rng        *rand.Rand
 
 	rowW []float64
 	colW []float64
@@ -629,6 +636,12 @@ func (r *cspRunner) search(ctx context.Context, st *cspState, yield func(Grid) b
 			return false
 		}
 
+		// Snap nearly-decided lines directly to concrete lines in a single step
+		// rather than branching cell-by-cell through them.
+		if dir, lineIdx, ok := r.findTightLine(st, 8); ok {
+			return r.branchConcreteLine(ctx, st, dir, lineIdx, yield)
+		}
+
 		row, col := r.selectCell(st)
 		if row == -1 {
 			return r.verifyAndYieldLeaf(st, yield)
@@ -704,6 +717,91 @@ func (r *cspRunner) search(ctx context.Context, st *cspState, yield func(Grid) b
 			return false
 		}
 	}
+}
+
+func (r *cspRunner) findTightLine(st *cspState, threshold int64) (Direction, int, bool) {
+	bestPoss := threshold + 1
+	bestDir := DirectionHorizontal
+	bestIdx := -1
+	for i := range r.n {
+		if p := st.across[i].MaxPossibilities(); p >= 2 && p < bestPoss {
+			bestPoss = p
+			bestDir = DirectionHorizontal
+			bestIdx = i
+		}
+		if p := st.down[i].MaxPossibilities(); p >= 2 && p < bestPoss {
+			bestPoss = p
+			bestDir = DirectionVertical
+			bestIdx = i
+		}
+	}
+	return bestDir, bestIdx, bestIdx != -1
+}
+
+func (r *cspRunner) branchConcreteLine(ctx context.Context, st *cspState, dir Direction, idx int, yield func(Grid) bool) bool {
+	var line primitives.PossibleLines
+	if dir == DirectionHorizontal {
+		line = st.across[idx]
+	} else {
+		line = st.down[idx]
+	}
+
+	var attempts []primitives.ConcreteLine
+	for cl := range line.Iterate() {
+		attempts = append(attempts, cl)
+	}
+	if len(attempts) > 1 {
+		r.rng.Shuffle(len(attempts), func(i, j int) {
+			attempts[i], attempts[j] = attempts[j], attempts[i]
+		})
+	}
+
+	for _, attempt := range attempts {
+		if ctx.Err() != nil || r.stoppedByCaller || r.hitRestartLimit {
+			return false
+		}
+		// Reject intra-line duplicate words immediately.
+		dup := false
+		for i := range attempt.Words {
+			for j := i + 1; j < len(attempt.Words); j++ {
+				if attempt.Words[i] == attempt.Words[j] {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+
+		child := st.clone()
+		def := primitives.MakeDefinite(attempt)
+		var dAcross, dDown uint64
+		if dir == DirectionHorizontal {
+			child.across[idx] = def
+			dAcross = uint64(1) << uint(idx)
+		} else {
+			child.down[idx] = def
+			dDown = uint64(1) << uint(idx)
+		}
+
+		if r.propagate(ctx, child, dAcross, dDown) {
+			r.search(ctx, child, yield)
+			if r.stoppedByCaller || ctx.Err() != nil || r.hitRestartLimit {
+				return false
+			}
+		} else {
+			r.restartConflicts++
+			if r.conflictLimit > 0 && r.restartConflicts >= r.conflictLimit {
+				r.hitRestartLimit = true
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (r *cspRunner) verifyAndYieldLeaf(st *cspState, yield func(Grid) bool) bool {
@@ -872,9 +970,23 @@ func (r *cspRunner) pickBestCellBit(st *cspState, row, col int) int {
 
 	if hasBlock {
 		var sc float64
-		if bestLetterScore < -1e15 {
+		if n < 2*r.minWordLen+1 {
+			// Lines cannot contain BlockBetween, so block counts are strictly linear O(W).
+			// Subtract ~2*ln(7.5) to adjust for 1 block bucket vs 26 letter buckets.
+			rc := r.rowCnt[0]
+			cc := r.colCnt[0]
+			if rc <= 0 || cc <= 0 {
+				sc = -1e12
+			} else {
+				effR := float64(rc-r.rowPref[0]) + lcvPrefWeight*float64(r.rowPref[0])
+				effC := float64(cc-r.colPref[0]) + lcvPrefWeight*float64(r.colPref[0])
+				sc = math.Log(effR) + math.Log(effC) - 4.0
+			}
+		} else if bestLetterScore < -1e15 {
 			sc = 0
 		} else {
+			// When BlockBetween is possible, raw block counts grow as O(W^k);
+			// calibrate relative to the best letter score instead.
 			sc = bestLetterScore - lcvBlockPenalty
 		}
 
@@ -902,7 +1014,9 @@ func (r *cspRunner) pickBestCellBit(st *cspState, row, col int) int {
 		if r.maxBlocks-totDefB <= 2 {
 			sc -= budgetBrakePen
 		}
-		sc += r.rng.Float64() * lcvJitter
+		if sc > -1e8 {
+			sc += r.rng.Float64() * lcvJitter
+		}
 		if sc > bestScore {
 			bestBit = 0
 		}
