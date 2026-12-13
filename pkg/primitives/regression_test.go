@@ -145,6 +145,53 @@ func TestTrailingBlocks(t *testing.T) {
 	}
 }
 
+func TestDefinite_PreservesObscurePreferenceMetadata(t *testing.T) {
+	// Single obscure word constructed directly.
+	obsc1 := MakeWordsFromPreferredAndObscure(nil, []string{"cop"}, 3)
+	if obsc1.MaxPossibilities() != 1 || obsc1.PrefPossibilities() != 0 {
+		t.Fatalf("single obscure MakeWordsFromPreferredAndObscure = (%d, pref=%d), want (1, 0)",
+			obsc1.MaxPossibilities(), obsc1.PrefPossibilities())
+	}
+	obsc2 := MakeWords([]string{"cop"}, 0, 3)
+	if obsc2.MaxPossibilities() != 1 || obsc2.PrefPossibilities() != 0 {
+		t.Fatalf("single obscure MakeWords = (%d, pref=%d), want (1, 0)",
+			obsc2.MaxPossibilities(), obsc2.PrefPossibilities())
+	}
+
+	// Mixed Words narrowed down to a single obscure word vs single preferred word.
+	mixed := MakeWordsFromPreferredAndObscure([]string{"cat", "car"}, []string{"cop"}, 3)
+	narrowObsc := mixed.Filter('p', 2)
+	if narrowObsc.PrefPossibilities() != 0 {
+		t.Fatalf("filtered obscure Definite PrefPossibilities = %d, want 0", narrowObsc.PrefPossibilities())
+	}
+	var cnt, pref [27]int64
+	narrowObsc.CharCountsAt(&cnt, &pref, 0)
+	if cnt['c'-'`'] != 1 || pref['c'-'`'] != 0 {
+		t.Fatalf("filtered obscure CharCountsAt(0) = (%d, pref=%d), want (1, 0)", cnt['c'-'`'], pref['c'-'`'])
+	}
+
+	narrowPref := mixed.Filter('r', 2)
+	if narrowPref.PrefPossibilities() != 1 {
+		t.Fatalf("filtered preferred Definite PrefPossibilities = %d, want 1", narrowPref.PrefPossibilities())
+	}
+	cnt, pref = [27]int64{}, [27]int64{}
+	narrowPref.CharCountsAt(&cnt, &pref, 0)
+	if cnt['c'-'`'] != 1 || pref['c'-'`'] != 1 {
+		t.Fatalf("filtered preferred CharCountsAt(0) = (%d, pref=%d), want (1, 1)", cnt['c'-'`'], pref['c'-'`'])
+	}
+
+	// Verify combinators propagate 0 preferred count when an obscure Definite is wrapped.
+	bb := MakeBlockBetween(narrowPref, narrowObsc)
+	if bb.MaxPossibilities() != 1 || bb.PrefPossibilities() != 0 {
+		t.Fatalf("BlockBetween(pref, obsc) = (%d, pref=%d), want (1, 0)", bb.MaxPossibilities(), bb.PrefPossibilities())
+	}
+	cnt, pref = [27]int64{}, [27]int64{}
+	bb.CharCountsAt(&cnt, &pref, 0)
+	if cnt['c'-'`'] != 1 || pref['c'-'`'] != 0 {
+		t.Fatalf("BlockBetween(pref, obsc).CharCountsAt(0) = (%d, pref=%d), want (1, 0)", cnt['c'-'`'], pref['c'-'`'])
+	}
+}
+
 func collectLineStrings(pl PossibleLines) []string {
 	var out []string
 	for cl := range pl.Iterate() {

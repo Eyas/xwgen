@@ -283,10 +283,10 @@ func MakeWordsFromPreferredAndObscure(preferred, obscure []string, numLetters in
 		return MakeImpossible(numLetters)
 	}
 	if len(preferred) == 1 && len(obscure) == 0 {
-		return MakeDefinite(ConcreteLine{Line: []rune(preferred[0]), Words: []string{preferred[0]}})
+		return makeDefinite(ConcreteLine{Line: []rune(preferred[0]), Words: []string{preferred[0]}}, true)
 	}
 	if len(preferred) == 0 && len(obscure) == 1 {
-		return MakeDefinite(ConcreteLine{Line: []rune(obscure[0]), Words: []string{obscure[0]}})
+		return makeDefinite(ConcreteLine{Line: []rune(obscure[0]), Words: []string{obscure[0]}}, false)
 	}
 	all := make([]string, len(preferred)+len(obscure))
 	copy(all, preferred)
@@ -307,7 +307,7 @@ func MakeWords(allWords []string, obscureIdx int, numLetters int) PossibleLines 
 		return MakeImpossible(numLetters)
 	}
 	if len(allWords) == 1 {
-		return MakeDefinite(ConcreteLine{Line: []rune(allWords[0]), Words: []string{allWords[0]}})
+		return makeDefinite(ConcreteLine{Line: []rune(allWords[0]), Words: []string{allWords[0]}}, obscureIdx > 0)
 	}
 	b := newWordBucket(allWords, obscureIdx)
 	return &Words{
@@ -327,7 +327,7 @@ func makeWordsFromBuf(b *wordBucket, buf []uint64, count, firstNZ, lastNZ int) P
 	if count == 1 {
 		idx := (firstNZ << 6) + bits.TrailingZeros64(buf[firstNZ])
 		w := b.words[idx]
-		return MakeDefinite(ConcreteLine{Line: []rune(w), Words: []string{w}})
+		return makeDefinite(ConcreteLine{Line: []rune(w), Words: []string{w}}, idx < b.numPref)
 	}
 	w := &Words{
 		bucket:    b,
@@ -354,7 +354,7 @@ func makeWordsFromBitset(b *wordBucket, bs []uint64, count, firstNZ, lastNZ int)
 	if count == 1 {
 		idx := (firstNZ << 6) + bits.TrailingZeros64(bs[firstNZ])
 		w := b.words[idx]
-		return MakeDefinite(ConcreteLine{Line: []rune(w), Words: []string{w}})
+		return makeDefinite(ConcreteLine{Line: []rune(w), Words: []string{w}}, idx < b.numPref)
 	}
 	return &Words{
 		bucket:    b,
@@ -1739,16 +1739,27 @@ func (c *Compound) String() string {
 
 // Definite represents a single concrete line.
 type Definite struct {
-	line ConcreteLine
+	line    ConcreteLine
+	obscure bool
 }
 
 func MakeDefinite(line ConcreteLine) *Definite {
 	return &Definite{line: line}
 }
 
-func (d *Definite) NumLetters() int          { return len(d.line.Line) }
-func (d *Definite) MaxPossibilities() int64  { return 1 }
-func (d *Definite) PrefPossibilities() int64 { return 1 }
+func makeDefinite(line ConcreteLine, preferred bool) *Definite {
+	return &Definite{line: line, obscure: !preferred}
+}
+
+func (d *Definite) NumLetters() int         { return len(d.line.Line) }
+func (d *Definite) MaxPossibilities() int64 { return 1 }
+
+func (d *Definite) PrefPossibilities() int64 {
+	if d.obscure {
+		return 0
+	}
+	return 1
+}
 
 func (d *Definite) MinBlocks() int {
 	cnt := 0
@@ -1774,7 +1785,9 @@ func (d *Definite) CharsAt(accumulate *CharSet, index int) {
 func (d *Definite) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
 	b := int(d.line.Line[index] - minChar)
 	counts[b] = satAdd(counts[b], 1)
-	prefCounts[b] = satAdd(prefCounts[b], 1)
+	if !d.obscure {
+		prefCounts[b] = satAdd(prefCounts[b], 1)
+	}
 }
 
 func (d *Definite) DefinitelyBlockedAt(index int) bool {
