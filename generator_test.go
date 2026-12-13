@@ -325,6 +325,74 @@ func TestGenerator_ExhaustiveSmallCompleteness(t *testing.T) {
 	}
 }
 
+func TestGenerator_Forbid2x2Blocks(t *testing.T) {
+	words := loadWords(t)
+	dict := make(map[string]bool, len(words))
+	for _, w := range words {
+		dict[w] = true
+	}
+
+	for _, side := range []int{5, 7, 8} {
+		t.Run(fmt.Sprintf("%dx%d", side, side), func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(42, uint64(side*10)))
+			gen := CreateGenerator(side, words, nil, nil, rng, GeneratorParams{
+				MinWordLength:   3,
+				MaxWordLength:   side,
+				Forbid2x2Blocks: true,
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			got := 0
+			for g := range gen.PossibleGrids(ctx) {
+				assertValidGrid(t, g, dict, 3, side)
+				for r := range side - 1 {
+					for c := range side - 1 {
+						if g.Get(c, r) == '`' && g.Get(c+1, r) == '`' &&
+							g.Get(c, r+1) == '`' && g.Get(c+1, r+1) == '`' {
+							t.Fatalf("found forbidden 2x2 block cluster at (%d,%d):\n%s", r, c, g.Repr())
+						}
+					}
+				}
+				got++
+				if got >= 3 {
+					break
+				}
+			}
+			if got != 3 {
+				t.Fatalf("expected 3 grids for %dx%d with Forbid2x2Blocks, got %d", side, side, got)
+			}
+		})
+	}
+}
+
+func TestGenerator_ReuseAcrossCalls(t *testing.T) {
+	words := loadWords(t)
+	dict := make(map[string]bool, len(words))
+	for _, w := range words {
+		dict[w] = true
+	}
+
+	rng := rand.New(rand.NewPCG(42, 1024))
+	gen := CreateGenerator(6, words, nil, nil, rng, GeneratorParams{MinWordLength: 3})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	for call := range 3 {
+		got := 0
+		for g := range gen.PossibleGrids(ctx) {
+			assertValidGrid(t, g, dict, 3, 6)
+			got++
+			if got >= 2 {
+				break
+			}
+		}
+		if got != 2 {
+			t.Fatalf("call %d: expected 2 grids, got %d", call, got)
+		}
+	}
+}
+
 func BenchmarkPossibleGrids(b *testing.B) {
 	words := loadWords(b)
 	b.ReportAllocs()

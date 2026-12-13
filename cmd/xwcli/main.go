@@ -20,6 +20,7 @@ func main() {
 	doAll := flag.Bool("all", false, "Generate all grids")
 	sideLength := flag.Int("width", 4, "The width of the grid")
 	minWordLength := flag.Int("min_length", 3, "The minimum word length")
+	forbid2x2 := flag.Bool("no_2x2", false, "Forbid 2x2 clusters of black squares")
 	file := flag.String("file", "", "The file to load words from")
 	obscureFile := flag.String("obscure", "", "The file to load obscure words from")
 	excludedFile := flag.String("excluded", "", "The file to load excluded words from")
@@ -101,8 +102,9 @@ func main() {
 		excludedWords,
 		rand.New(randSource),
 		xwgen.GeneratorParams{
-			MinWordLength: *minWordLength,
-			MaxWordLength: *sideLength,
+			MinWordLength:   *minWordLength,
+			MaxWordLength:   *sideLength,
+			Forbid2x2Blocks: *forbid2x2,
 		},
 	)
 
