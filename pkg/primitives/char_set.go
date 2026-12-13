@@ -14,10 +14,12 @@ type CharSet struct {
 }
 
 const (
-	minChar  = '`'                   // 96
-	maxChar  = 'z'                   // 122
-	numChars = maxChar - minChar + 1 // 27 characters
-	fullBits = 0x7ffffff
+	minChar        = '`'                   // 96
+	maxChar        = 'z'                   // 122
+	numChars       = maxChar - minChar + 1 // 27 characters
+	blockBit       = uint32(1)             // bit 0 is '`'
+	allLettersBits = uint32(0x7fffffe)     // bits 1..26 are 'a'..'z'
+	fullBits       = uint32(0x7ffffff)     // bits 0..26
 )
 
 // NewCharSet creates a new optimized character set.
@@ -30,6 +32,21 @@ func DefaultCharSet() *CharSet {
 	return &CharSet{}
 }
 
+// FullCharSet returns a CharSet containing the block character and all letters 'a'..'z'.
+func FullCharSet() CharSet {
+	return CharSet{bits: fullBits}
+}
+
+// CharSetFromBits returns a CharSet initialized from a raw 27-bit mask.
+func CharSetFromBits(b uint32) CharSet {
+	return CharSet{bits: b & fullBits}
+}
+
+// Bits returns the underlying 27-bit mask (bit 0 = '`', bits 1..26 = 'a'..'z').
+func (c CharSet) Bits() uint32 {
+	return c.bits
+}
+
 // Add adds a character to the set.
 func (c *CharSet) Add(r rune) error {
 	if r < minChar || r > maxChar {
@@ -39,6 +56,18 @@ func (c *CharSet) Add(r rune) error {
 	bitPos := uint(r - minChar)
 	c.bits |= 1 << bitPos
 	return nil
+}
+
+func (c *CharSet) addUnchecked(r rune) {
+	c.bits |= 1 << uint(r-minChar)
+}
+
+// Remove removes a character from the set if present.
+func (c *CharSet) Remove(r rune) {
+	if r < minChar || r > maxChar {
+		return
+	}
+	c.bits &^= 1 << uint(r-minChar)
 }
 
 // AddAll adds all characters from another set to this set.
@@ -55,10 +84,37 @@ func (c *CharSet) Contains(r rune) bool {
 	return c.bits&(1<<bitPos) != 0
 }
 
+// IsEmpty checks if the set contains no characters.
+func (c CharSet) IsEmpty() bool {
+	return c.bits == 0
+}
+
 // IsFull checks if the set is full.
 func (c CharSet) IsFull() bool {
-	// return c.Count() == numChars
 	return c.bits == fullBits
+}
+
+// HasBlock returns true if the block character '`' is in the set.
+func (c CharSet) HasBlock() bool {
+	return c.bits&blockBit != 0
+}
+
+// HasAnyLetter returns true if at least one letter 'a'..'z' is in the set.
+func (c CharSet) HasAnyLetter() bool {
+	return c.bits&allLettersBits != 0
+}
+
+// HasAllLetters returns true if all 26 letters 'a'..'z' are in the set.
+func (c CharSet) HasAllLetters() bool {
+	return c.bits&allLettersBits == allLettersBits
+}
+
+// SingleRune returns the sole character in the set if Count() == 1.
+func (c CharSet) SingleRune() (rune, bool) {
+	if c.bits == 0 || c.bits&(c.bits-1) != 0 {
+		return 0, false
+	}
+	return rune(minChar + bits.TrailingZeros32(c.bits)), true
 }
 
 // Capacity returns the number of characters that can be added to the set.

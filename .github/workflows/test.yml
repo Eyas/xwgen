@@ -5,6 +5,8 @@ permissions:
   deployments: write
   # contents permission to update benchmark contents in gh-pages branch
   contents: write
+  # pull-requests permission for github-action-benchmark alert comments on PRs
+  pull-requests: write
 
 on:
   push:

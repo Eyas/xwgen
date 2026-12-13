@@ -289,7 +289,7 @@ func TestWords(t *testing.T) {
 		{"only regulars remain when we only match that", []rune{'a'}, 1, MakeWordsFromPreferredAndObscure([]string{"cat", "car"}, []string{}, 3), false},
 		{"one regular and one obscure remain", []rune{'t'}, 2, MakeWordsFromPreferredAndObscure([]string{"cat"}, []string{"cot"}, 3), false},
 		{"becomes a definite when only one remains - regular", []rune{'r'}, 2, &Definite{line: ConcreteLine{Line: []rune{'c', 'a', 'r'}, Words: []string{"car"}}}, false},
-		{"becomes a definite when only one remains - obscure", []rune{'p'}, 2, &Definite{line: ConcreteLine{Line: []rune{'c', 'o', 'p'}, Words: []string{"cop"}}}, false},
+		{"becomes a definite when only one remains - obscure", []rune{'p'}, 2, &Definite{line: ConcreteLine{Line: []rune{'c', 'o', 'p'}, Words: []string{"cop"}}, obscure: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := DefaultCharSet()
@@ -303,8 +303,23 @@ func TestWords(t *testing.T) {
 			if tc.wantUnchanged {
 				return
 			}
-			if !reflect.DeepEqual(tc.want, got) {
-				t.Errorf("FilterAny(%v, %d) = %v, want %v", cs, tc.index, got, tc.want)
+			if reflect.TypeOf(got) != reflect.TypeOf(tc.want) {
+				t.Fatalf("FilterAny(%v, %d) type = %T, want %T", cs, tc.index, got, tc.want)
+			}
+			if got.MaxPossibilities() != tc.want.MaxPossibilities() || got.PrefPossibilities() != tc.want.PrefPossibilities() {
+				t.Errorf("FilterAny(%v, %d) counts = (%d, pref=%d), want (%d, pref=%d)",
+					cs, tc.index, got.MaxPossibilities(), got.PrefPossibilities(),
+					tc.want.MaxPossibilities(), tc.want.PrefPossibilities())
+			}
+			var gotLines, wantLines []ConcreteLine
+			for l := range got.Iterate() {
+				gotLines = append(gotLines, l)
+			}
+			for l := range tc.want.Iterate() {
+				wantLines = append(wantLines, l)
+			}
+			if diff := cmp.Diff(wantLines, gotLines); diff != "" {
+				t.Errorf("FilterAny(%v, %d) lines mismatch (-want +got):\n%s", cs, tc.index, diff)
 			}
 		})
 	}

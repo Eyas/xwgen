@@ -101,7 +101,7 @@ func main() {
 		excludedWords,
 		rand.New(randSource),
 		xwgen.GeneratorParams{
-			MinWordLength: 3,
+			MinWordLength: *minWordLength,
 			MaxWordLength: *sideLength,
 		},
 	)
