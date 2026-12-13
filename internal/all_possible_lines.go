@@ -14,6 +14,7 @@ type AllPossibleLinesParams struct {
 	LineLength     int
 	MinWordLength  *int
 	MaxWordLength  *int
+	Rand           *rand.Rand
 }
 
 type params struct {
@@ -23,6 +24,7 @@ type params struct {
 	lineLength     int
 	minWordLength  int
 	maxWordLength  int
+	rand           *rand.Rand
 }
 
 func asParams(p AllPossibleLinesParams) params {
@@ -31,6 +33,7 @@ func asParams(p AllPossibleLinesParams) params {
 		obscureWords:   p.ObscureWords,
 		excludedWords:  p.ExcludedWords,
 		lineLength:     p.LineLength,
+		rand:           p.Rand,
 	}
 
 	if p.MinWordLength == nil {
@@ -44,151 +47,133 @@ func asParams(p AllPossibleLinesParams) params {
 	} else {
 		pp.maxWordLength = *p.MaxWordLength
 	}
+	if pp.maxWordLength > p.LineLength {
+		pp.maxWordLength = p.LineLength
+	}
 
 	return pp
 }
 
-type allPossibleLineState struct {
-	lineLength    int
-	minWordLength int
-	maxWordLength int
-
-	preferredWordsByLength map[int][]string
-	obscureWordsByLength   map[int][]string
-
-	excludedWords map[string]bool
-
-	memoizedLines map[int]primitives.PossibleLines
-}
-
-func (s *allPossibleLineState) allPossibleLines(ctx context.Context, atLength int) primitives.PossibleLines {
-	if ctx.Err() != nil {
-		return primitives.MakeImpossible(atLength)
-	}
-
-	memo, ok := s.memoizedLines[atLength]
-	if ok {
-		return memo
-	}
-
-	if atLength > s.lineLength {
-		panic("atLength > lineLength -- this should never happen")
-	}
-
-	if atLength < s.minWordLength {
-		return primitives.MakeImpossible(atLength)
-	}
-
-	words := primitives.MakeWordsFromPreferredAndObscure(s.preferredWordsByLength[atLength], s.obscureWordsByLength[atLength], atLength)
-
-	var blockBetweenPossibilities []primitives.PossibleLines
-	// recurse into all combination of [ANYTHING]*[ANYTHING]
-	//
-	// For length 10:
-	// 0 1 2 3 4 5 6 7 8 9
-	// _ _ _ _ _ _ _ _ _ _
-	//       ^     ^
-	// Blockage can be anywhere etween idx 3 and len-4 (inclusive).
-	betweenIdxStart := s.minWordLength
-	betweenIdxFromEnd := (1 + s.minWordLength)
-	if atLength >= (betweenIdxStart + betweenIdxFromEnd) {
-		blockBetweenPossibilities = make([]primitives.PossibleLines, 0, atLength-6)
-		for i := betweenIdxStart; i <= atLength-betweenIdxFromEnd; i++ {
-			firstLength := i                   // Always >= minWordLength.
-			secondLength := atLength - (i + 1) // Always >= minWordLength.
-
-			blockBetweenPossibilities = append(blockBetweenPossibilities, primitives.MakeBlockBetween(
-				s.allPossibleLines(ctx, firstLength),
-				s.allPossibleLines(ctx, secondLength),
-			))
-		}
-
-		// Shuffle the possibilities
-		rand.Shuffle(len(blockBetweenPossibilities), func(i, j int) {
-			blockBetweenPossibilities[i], blockBetweenPossibilities[j] = blockBetweenPossibilities[j], blockBetweenPossibilities[i]
-		})
-	}
-
-	// recurse into *[ANYTHING], and [ANYTHING]*
-	var blockBefore, blockAfter primitives.PossibleLines
-	if smaller := s.allPossibleLines(ctx, atLength-1); !isImpossible(smaller) {
-		blockBefore = primitives.MakeBlockBefore(smaller)
-		blockAfter = primitives.MakeBlockAfter(smaller)
-	}
-
-	if blockBefore == nil && blockAfter == nil && len(blockBetweenPossibilities) == 0 {
-		s.memoizedLines[atLength] = words
-		return words
-	}
-
-	allPossibilities := []primitives.PossibleLines{words}
-	if blockBefore != nil {
-		allPossibilities = append(allPossibilities, blockBefore)
-	}
-	if blockAfter != nil {
-		allPossibilities = append(allPossibilities, blockAfter)
-	}
-	// Append all elements from blockBetweenPossibilities efficiently
-	if len(blockBetweenPossibilities) > 0 {
-		allPossibilities = append(allPossibilities, blockBetweenPossibilities...)
-	}
-	compound := primitives.MakeCompound(allPossibilities, atLength)
-	s.memoizedLines[atLength] = compound
-	return compound
-}
-
-// AllPossibleLines returns a set of all possible lines for the given parameters.
+// AllPossibleLines returns an unambiguous canonical PossibleLines DAG representing
+// every valid crossword line of length p.LineLength matching:
+//
+//	AnyLine(L) = Words(L)
+//	           | BlockBefore(AnyLine(L-1))
+//	           | TrailingBlocks(Words(w), L-w)          for w in [minLen, min(maxLen, L-1)]
+//	           | BlockBetween(Words(w), AnyLine(L-1-w)) for w in [minLen, min(maxLen, L-1-minLen)]
+//
+// Every valid line pattern has exactly one derivation, eliminating structural
+// duplication (e.g. 43,771 derivations -> 797 unique patterns at N=15).
 func AllPossibleLines(ctx context.Context, p AllPossibleLinesParams) (primitives.PossibleLines, error) {
-	params := asParams(p)
-	state := allPossibleLineState{
-		lineLength:    params.lineLength,
-		minWordLength: params.minWordLength,
-		maxWordLength: params.maxWordLength,
-	}
-	state.memoizedLines = make(map[int]primitives.PossibleLines)
-
-	state.preferredWordsByLength = make(map[int][]string)
-	state.obscureWordsByLength = make(map[int][]string)
-	state.excludedWords = make(map[string]bool)
-
-	for _, word := range params.excludedWords {
-		state.excludedWords[word] = true
+	pp := asParams(p)
+	if pp.lineLength <= 0 || pp.minWordLength <= 0 || pp.minWordLength > pp.maxWordLength {
+		return primitives.MakeImpossible(max(pp.lineLength, 0)), ctx.Err()
 	}
 
-	for _, word := range params.preferredWords {
-		if len(word) < params.minWordLength || len(word) > params.maxWordLength {
+	excluded := make(map[string]struct{}, len(pp.excludedWords))
+	for _, word := range pp.excludedWords {
+		excluded[word] = struct{}{}
+	}
+
+	seen := make(map[string]struct{}, len(pp.preferredWords)+len(pp.obscureWords))
+	preferredByLen := make([][]string, pp.lineLength+1)
+	obscureByLen := make([][]string, pp.lineLength+1)
+
+	for _, word := range pp.preferredWords {
+		l := len(word)
+		if l < pp.minWordLength || l > pp.maxWordLength {
 			continue
 		}
-		if _, ok := state.excludedWords[word]; ok {
+		if _, skip := excluded[word]; skip {
 			continue
 		}
-		state.preferredWordsByLength[len(word)] = append(state.preferredWordsByLength[len(word)], word)
-	}
-
-	for _, word := range params.obscureWords {
-		if len(word) < params.minWordLength || len(word) > params.maxWordLength {
+		if _, dup := seen[word]; dup {
 			continue
 		}
-		if _, ok := state.excludedWords[word]; ok {
+		seen[word] = struct{}{}
+		preferredByLen[l] = append(preferredByLen[l], word)
+	}
+
+	for _, word := range pp.obscureWords {
+		l := len(word)
+		if l < pp.minWordLength || l > pp.maxWordLength {
 			continue
 		}
-		state.obscureWordsByLength[len(word)] = append(state.obscureWordsByLength[len(word)], word)
+		if _, skip := excluded[word]; skip {
+			continue
+		}
+		if _, dup := seen[word]; dup {
+			continue
+		}
+		seen[word] = struct{}{}
+		obscureByLen[l] = append(obscureByLen[l], word)
 	}
 
-	for i := params.minWordLength; i <= params.lineLength; i++ {
-		if _, ok := state.preferredWordsByLength[i]; !ok {
-			state.preferredWordsByLength[i] = []string{}
+	wordsByLen := make([]primitives.PossibleLines, pp.lineLength+1)
+	for l := range pp.lineLength + 1 {
+		if ctx.Err() != nil {
+			return primitives.MakeImpossible(pp.lineLength), ctx.Err()
 		}
-		if _, ok := state.obscureWordsByLength[i]; !ok {
-			state.obscureWordsByLength[i] = []string{}
+		if l < pp.minWordLength || l > pp.maxWordLength {
+			wordsByLen[l] = primitives.MakeImpossible(l)
+			continue
 		}
+		wordsByLen[l] = primitives.MakeWordsFromPreferredAndObscure(preferredByLen[l], obscureByLen[l], l)
 	}
 
-	possibleLines := state.allPossibleLines(ctx, params.lineLength)
-	return possibleLines, ctx.Err()
+	anyLine := make([]primitives.PossibleLines, pp.lineLength+1)
+	for l := range pp.lineLength + 1 {
+		if ctx.Err() != nil {
+			return primitives.MakeImpossible(pp.lineLength), ctx.Err()
+		}
+		if l < pp.minWordLength {
+			anyLine[l] = primitives.MakeImpossible(l)
+			continue
+		}
+
+		var parts []primitives.PossibleLines
+
+		// 1. Unbroken word of exact length l.
+		if l <= pp.maxWordLength && !isImpossible(wordsByLen[l]) {
+			parts = append(parts, wordsByLen[l])
+		}
+
+		// 2. Leading block followed by any valid line of length l-1.
+		if l-1 >= pp.minWordLength && !isImpossible(anyLine[l-1]) {
+			parts = append(parts, primitives.MakeBlockBefore(anyLine[l-1]))
+		}
+
+		// 3. Single word of length w followed by (l-w) trailing blocks.
+		for w := pp.minWordLength; w <= pp.maxWordLength && w < l; w++ {
+			if isImpossible(wordsByLen[w]) {
+				continue
+			}
+			parts = append(parts, primitives.MakeTrailingBlocks(wordsByLen[w], l-w))
+		}
+
+		// 4. First word of length w, then a separator block, then any valid line of length l-1-w.
+		var betweens []primitives.PossibleLines
+		for w := pp.minWordLength; w <= pp.maxWordLength && w <= l-1-pp.minWordLength; w++ {
+			rem := l - 1 - w
+			if isImpossible(wordsByLen[w]) || isImpossible(anyLine[rem]) {
+				continue
+			}
+			betweens = append(betweens, primitives.MakeBlockBetween(wordsByLen[w], anyLine[rem]))
+		}
+		if pp.rand != nil && len(betweens) > 1 {
+			pp.rand.Shuffle(len(betweens), func(i, j int) {
+				betweens[i], betweens[j] = betweens[j], betweens[i]
+			})
+		}
+		parts = append(parts, betweens...)
+
+		anyLine[l] = primitives.MakeCompound(parts, l)
+	}
+
+	return anyLine[pp.lineLength], ctx.Err()
 }
 
 func isImpossible(p primitives.PossibleLines) bool {
-	_, isImpossible := p.(*primitives.Impossible)
-	return isImpossible
+	_, ok := p.(*primitives.Impossible)
+	return ok
 }

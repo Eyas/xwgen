@@ -1,0 +1,154 @@
+package primitives
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+)
+
+func TestBugRegression_CompoundRemoveWordOptionsImmutable(t *testing.T) {
+	w1 := MakeWordsFromPreferredAndObscure([]string{"cat", "dog"}, nil, 3)
+	w2 := MakeWordsFromPreferredAndObscure([]string{"bat", "rat"}, nil, 3)
+	w3 := MakeWordsFromPreferredAndObscure([]string{"hat", "mat"}, nil, 3)
+	comp := MakeCompound([]PossibleLines{w1, w2, w3}, 3)
+
+	before := collectLineStrings(comp)
+	filtered := comp.RemoveWordOptions([]string{"bat"})
+	after := collectLineStrings(comp)
+
+	if diff := cmp.Diff(before, after); diff != "" {
+		t.Fatalf("Compound.RemoveWordOptions mutated original Compound (-before +after):\n%s", diff)
+	}
+	wantFiltered := []string{"cat", "dog", "rat", "hat", "mat"}
+	if diff := cmp.Diff(wantFiltered, collectLineStrings(filtered)); diff != "" {
+		t.Fatalf("Compound.RemoveWordOptions result mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestBugRegression_DefiniteRemoveWordOptionsBlockedLine(t *testing.T) {
+	d := MakeDefinite(ConcreteLine{
+		Line:  []rune("`cat"),
+		Words: []string{"cat"},
+	})
+	removed := d.RemoveWordOptions([]string{"cat"})
+	if !isActuallyImpossible(removed) {
+		t.Fatalf("Definite.RemoveWordOptions on blocked line should return Impossible, got %T (%v)", removed, removed)
+	}
+	kept := d.RemoveWordOptions([]string{"dog"})
+	if kept != d {
+		t.Fatalf("Definite.RemoveWordOptions for non-matching word should return self")
+	}
+}
+
+func TestBugRegression_BlockBetweenIterateNoAliasing(t *testing.T) {
+	first := MakeBlockAfter(MakeWordsFromPreferredAndObscure([]string{"cat", "dog"}, nil, 3))
+	second := MakeBlockBefore(MakeWordsFromPreferredAndObscure([]string{"ax", "by"}, nil, 2))
+	bb := MakeBlockBetween(first, second)
+
+	var lines []string
+	var words [][]string
+	for cl := range bb.Iterate() {
+		lines = append(lines, string(cl.Line))
+		words = append(words, cl.Words)
+	}
+
+	wantLines := []string{"cat```ax", "cat```by", "dog```ax", "dog```by"}
+	if diff := cmp.Diff(wantLines, lines); diff != "" {
+		t.Fatalf("BlockBetween.Iterate aliased yielded Line slices (-want +got):\n%s", diff)
+	}
+	wantWords := [][]string{{"cat", "ax"}, {"cat", "by"}, {"dog", "ax"}, {"dog", "by"}}
+	if diff := cmp.Diff(wantWords, words); diff != "" {
+		t.Fatalf("BlockBetween.Iterate aliased yielded Words slices (-want +got):\n%s", diff)
+	}
+}
+
+func TestBugRegression_MakeWordsNoCallerMutation(t *testing.T) {
+	backing := []string{"cat", "dog", "SENTINEL"}
+	preferred := backing[:2]
+	obscure := []string{"bat"}
+
+	_ = MakeWordsFromPreferredAndObscure(preferred, obscure, 3)
+	if backing[2] != "SENTINEL" {
+		t.Fatalf("MakeWordsFromPreferredAndObscure mutated caller backing array: got %q, want %q", backing[2], "SENTINEL")
+	}
+}
+
+func TestBugRegression_MakeImpossibleLargeLength(t *testing.T) {
+	for _, n := range []int{0, 1, 25, 31, 32, 64} {
+		imp := MakeImpossible(n)
+		if imp.NumLetters() != n || imp.MaxPossibilities() != 0 {
+			t.Fatalf("MakeImpossible(%d) = (%d, %d)", n, imp.NumLetters(), imp.MaxPossibilities())
+		}
+	}
+}
+
+func TestTrailingBlocks(t *testing.T) {
+	words := MakeWordsFromPreferredAndObscure([]string{"cat", "car"}, []string{"cot"}, 3)
+	tb := MakeTrailingBlocks(words, 2)
+
+	if tb.NumLetters() != 5 {
+		t.Fatalf("NumLetters = %d, want 5", tb.NumLetters())
+	}
+	if tb.MaxPossibilities() != 3 || tb.PrefPossibilities() != 2 {
+		t.Fatalf("counts = (%d, pref=%d), want (3, 2)", tb.MaxPossibilities(), tb.PrefPossibilities())
+	}
+	if tb.MinBlocks() != 2 {
+		t.Fatalf("MinBlocks = %d, want 2", tb.MinBlocks())
+	}
+	if !tb.DefinitelyBlockedAt(3) || !tb.DefinitelyBlockedAt(4) || tb.DefinitelyBlockedAt(2) {
+		t.Fatalf("DefinitelyBlockedAt mismatch")
+	}
+	if !isActuallyImpossible(tb.FilterMaxBlocks(1)) {
+		t.Fatalf("FilterMaxBlocks(1) should be Impossible")
+	}
+	if tb.FilterMaxBlocks(2) != tb {
+		t.Fatalf("FilterMaxBlocks(2) should return self")
+	}
+
+	got := collectLineStrings(tb)
+	want := []string{"cat``", "car``", "cot``"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("TrailingBlocks.Iterate mismatch (-want +got):\n%s", diff)
+	}
+
+	filtered := tb.Filter('a', 1)
+	if diff := cmp.Diff([]string{"cat``", "car``"}, collectLineStrings(filtered)); diff != "" {
+		t.Fatalf("TrailingBlocks.Filter('a', 1) mismatch (-want +got):\n%s", diff)
+	}
+	if !isActuallyImpossible(tb.Filter('a', 3)) {
+		t.Fatalf("TrailingBlocks.Filter('a', 3) should be Impossible")
+	}
+	if tb.Filter(kBlocked, 4) != tb {
+		t.Fatalf("TrailingBlocks.Filter(kBlocked, 4) should return self")
+	}
+
+	var cs CharSet
+	tb.CharsAt(&cs, 4)
+	if !cs.HasBlock() || cs.Count() != 1 {
+		t.Fatalf("CharsAt(4) = %v, want only block", &cs)
+	}
+
+	var cnt, pref [27]int64
+	tb.CharCountsAt(&cnt, &pref, 1)
+	if cnt['a'-'`'] != 2 || pref['a'-'`'] != 2 || cnt['o'-'`'] != 1 || pref['o'-'`'] != 0 {
+		t.Fatalf("CharCountsAt(1) unexpected: a=(%d,%d) o=(%d,%d)",
+			cnt['a'-'`'], pref['a'-'`'], cnt['o'-'`'], pref['o'-'`'])
+	}
+
+	choice := tb.MakeChoice()
+	combined := append(collectLineStrings(choice.Choice), collectLineStrings(choice.Remaining)...)
+	slices.Sort(combined)
+	slices.Sort(want)
+	if diff := cmp.Diff(want, combined); diff != "" {
+		t.Fatalf("TrailingBlocks.MakeChoice partition mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func collectLineStrings(pl PossibleLines) []string {
+	var out []string
+	for cl := range pl.Iterate() {
+		out = append(out, string(cl.Line))
+	}
+	return out
+}

@@ -3,13 +3,15 @@ package primitives
 import (
 	"fmt"
 	"iter"
+	"math"
+	"math/bits"
 	"slices"
 	"strings"
 )
 
 const kBlocked = '`'
 
-// ChoiceStep represents a single choice in deciding what the a given line in a puzzle should be,
+// ChoiceStep represents a single choice in deciding what a given line in a puzzle should be,
 // dividing the set of possible lines into two sets that can be iterated over.
 type ChoiceStep struct {
 	Choice    PossibleLines
@@ -18,9 +20,9 @@ type ChoiceStep struct {
 
 type sealed = any
 
-// PossibleLines represents a set of possible lines in our puzzle. A 'Line' is a string of values
-// in the puzzle's boxes representing an entire line from start to end. It can include characters
-// and blocked cells.
+// PossibleLines represents an immutable set of possible lines in our puzzle.
+// A 'Line' is a string of values in the puzzle's boxes representing an entire line from start to end.
+// It can include characters ('a'..'z') and blocked cells ('`').
 type PossibleLines interface {
 	sealed // This interface is not meant to be implemented by anything other than the types below.
 
@@ -32,8 +34,22 @@ type PossibleLines interface {
 	// This can be lower since some lines might include repeated words, etc.
 	MaxPossibilities() int64
 
+	// PrefPossibilities returns an upper bound on the number of possible lines composed
+	// exclusively of preferred words.
+	PrefPossibilities() int64
+
+	// MinBlocks returns the minimum number of blocked cells present in any line in this set.
+	MinBlocks() int
+
+	// FilterMaxBlocks filters the set to lines containing at most maxBlocks blocked cells.
+	FilterMaxBlocks(maxBlocks int) PossibleLines
+
 	// CharsAt adds the characters that can appear at a given index to the given set.
 	CharsAt(accumulate *CharSet, index int)
+
+	// CharCountsAt accumulates the weighted support counts for each character ('`'.. 'z',
+	// indexed 0..26) at the given index into counts (all lines) and prefCounts (preferred-only lines).
+	CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int)
 
 	// DefinitelyBlockedAt returns true if the line is definitely blocked at the given index.
 	DefinitelyBlockedAt(index int) bool
@@ -43,15 +59,15 @@ type PossibleLines interface {
 	// i.e., these words are guaranteed to appear in the line.
 	DefiniteWords() []string
 
-	// FilterAny filters the set of possible lines to only include those that contain the given
-	// character at the given index.
+	// FilterAny filters the set of possible lines to only include those that contain any
+	// character in constraint at the given index.
 	FilterAny(constraint *CharSet, index int) PossibleLines
 
 	// Filter filters the set of possible lines to only include those that contain the given
 	// character at the given index.
 	Filter(constraint rune, index int) PossibleLines
 
-	// RemoveWordOptions strips the possible lines to no longer include a given set of word.
+	// RemoveWordOptions strips the possible lines to no longer include a given set of words.
 	RemoveWordOptions(word []string) PossibleLines
 
 	// Iterate returns a sequence of all possible lines.
@@ -69,82 +85,196 @@ type PossibleLines interface {
 	String() string
 }
 
+func satAdd(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func satMul(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+// ============================================================================
+// Impossible
+// ============================================================================
+
 // Impossible represents an empty set of possible lines.
 type Impossible struct {
 	numLetters int
 }
 
-func (i *Impossible) NumLetters() int {
-	return i.numLetters
-}
+var impossibleCache [32]Impossible
 
-func (i *Impossible) MaxPossibilities() int64 {
-	return 0
+func init() {
+	for i := range impossibleCache {
+		impossibleCache[i] = Impossible{numLetters: i}
+	}
 }
-
-func (i *Impossible) CharsAt(accumulate *CharSet, index int) {
-}
-
-func (i *Impossible) DefinitelyBlockedAt(index int) bool {
-	return false
-}
-
-func (i *Impossible) DefiniteWords() []string {
-	return nil
-}
-
-func (i *Impossible) FilterAny(constraint *CharSet, index int) PossibleLines {
-	return i
-}
-
-func (i *Impossible) Filter(constraint rune, index int) PossibleLines {
-	return i
-}
-
-func (i *Impossible) RemoveWordOptions(words []string) PossibleLines {
-	return i
-}
-
-func (i *Impossible) Iterate() iter.Seq[ConcreteLine] {
-	return func(yield func(ConcreteLine) bool) {}
-}
-
-func (i *Impossible) FirstOrNull() *ConcreteLine {
-	return nil
-}
-
-func (i *Impossible) MakeChoice() ChoiceStep {
-	panic("Cannot call MakeChoice on Impossible")
-}
-
-func (i *Impossible) String() string {
-	return fmt.Sprintf("Impossible(%d)", i.numLetters)
-}
-
-var ic = make([]Impossible, 25)
 
 func MakeImpossible(numLetters int) *Impossible {
-	if ic[numLetters] == (Impossible{}) {
-		ic[numLetters] = Impossible{numLetters: numLetters}
+	if numLetters >= 0 && numLetters < len(impossibleCache) {
+		return &impossibleCache[numLetters]
 	}
-	return &ic[numLetters]
+	return &Impossible{numLetters: numLetters}
 }
 
-// Words represents a set of possible lines that are exactly filled with any one of the given words.
-//
-// Each word in 'Words' is exactly the same length, fully occupying the line.
-type Words struct {
-	allWords   []string // All words, starting with preferred, then obscure
-	obscureIdx int      // Index of first obscure word, if 0, all words are obscure, if len(allWords), all words are preferred
-	// letterMasks caches, for each index, the bitmask of allowed runes across all words.
-	// It accelerates CharsAt and lets FilterAny early-return.
-	letterMasks []CharSet
-	// Small ring buffer cache for hot repeated FilterAny calls.
-	filterAnyMemo     [4]filterAnyMemoEntry
-	filterAnyMemoNext uint8
+func isImpossible(p PossibleLines) bool {
+	_, ok := p.(*Impossible)
+	return ok
+}
 
-	filterMemo     [1]filterMemoEntry
-	filterMemoNext uint8
+func (i *Impossible) NumLetters() int                                        { return i.numLetters }
+func (i *Impossible) MaxPossibilities() int64                                { return 0 }
+func (i *Impossible) PrefPossibilities() int64                               { return 0 }
+func (i *Impossible) MinBlocks() int                                         { return 0 }
+func (i *Impossible) FilterMaxBlocks(maxBlocks int) PossibleLines            { return i }
+func (i *Impossible) CharsAt(accumulate *CharSet, index int)                 {}
+func (i *Impossible) CharCountsAt(counts, prefCounts *[27]int64, index int)  {}
+func (i *Impossible) DefinitelyBlockedAt(index int) bool                     { return false }
+func (i *Impossible) DefiniteWords() []string                                { return nil }
+func (i *Impossible) FilterAny(constraint *CharSet, index int) PossibleLines { return i }
+func (i *Impossible) Filter(constraint rune, index int) PossibleLines        { return i }
+func (i *Impossible) RemoveWordOptions(words []string) PossibleLines         { return i }
+func (i *Impossible) Iterate() iter.Seq[ConcreteLine]                        { return func(func(ConcreteLine) bool) {} }
+func (i *Impossible) FirstOrNull() *ConcreteLine                             { return nil }
+func (i *Impossible) MakeChoice() ChoiceStep                                 { panic("Cannot call MakeChoice on Impossible") }
+func (i *Impossible) String() string                                         { return fmt.Sprintf("Impossible(%d)", i.numLetters) }
+
+// ============================================================================
+// Words (Bitset-Indexed, Pointer-Free, Immutable)
+// ============================================================================
+
+// wordBucket holds an immutable inverted-index bitset representation shared across all
+// filtered derivatives of a word list of a single length.
+type wordBucket struct {
+	words          []string
+	wordLen        int
+	numPref        int
+	numChunks      int
+	fullPrefChunks int
+	prefTailMask   uint64
+
+	// charMask[pos][ch] is a slice of numChunks uint64 words; bit w is 1 iff words[w][pos] == 'a'+ch.
+	charMask [][26][]uint64
+	allMask  []uint64
+
+	// wordID maps a word string to its first index in words; dupIDs handles duplicate inputs if any.
+	wordID map[string]int
+	dupIDs map[string][]int
+}
+
+func newWordBucket(allWords []string, numPref int) *wordBucket {
+	cnt := len(allWords)
+	wordLen := len(allWords[0])
+	if numPref < 0 {
+		numPref = 0
+	} else if numPref > cnt {
+		numPref = cnt
+	}
+
+	// Copy input words so we never alias or mutate caller backing arrays.
+	words := make([]string, cnt)
+	copy(words, allWords)
+
+	numChunks := (cnt + 63) / 64
+	backing := make([]uint64, wordLen*26*numChunks)
+	charMask := make([][26][]uint64, wordLen)
+	off := 0
+	for pos := range wordLen {
+		for ch := range 26 {
+			charMask[pos][ch] = backing[off : off+numChunks]
+			off += numChunks
+		}
+	}
+
+	wordID := make(map[string]int, cnt)
+	var dupIDs map[string][]int
+
+	for wIdx, w := range words {
+		if prev, exists := wordID[w]; exists {
+			if dupIDs == nil {
+				dupIDs = make(map[string][]int)
+			}
+			if _, ok := dupIDs[w]; !ok {
+				dupIDs[w] = []int{prev}
+			}
+			dupIDs[w] = append(dupIDs[w], wIdx)
+		} else {
+			wordID[w] = wIdx
+		}
+
+		chunk := wIdx >> 6
+		bit := uint64(1) << uint(wIdx&63)
+		for pos := range wordLen {
+			c := w[pos]
+			if c >= 'a' && c <= 'z' {
+				charMask[pos][c-'a'][chunk] |= bit
+			}
+		}
+	}
+
+	allMask := make([]uint64, numChunks)
+	for i := range numChunks - 1 {
+		allMask[i] = ^uint64(0)
+	}
+	if rem := cnt & 63; rem == 0 {
+		allMask[numChunks-1] = ^uint64(0)
+	} else {
+		allMask[numChunks-1] = (uint64(1) << uint(rem)) - 1
+	}
+
+	fullPrefChunks := numPref >> 6
+	var prefTailMask uint64
+	if rem := numPref & 63; rem > 0 {
+		prefTailMask = (uint64(1) << uint(rem)) - 1
+	}
+
+	return &wordBucket{
+		words:          words,
+		wordLen:        wordLen,
+		numPref:        numPref,
+		numChunks:      numChunks,
+		fullPrefChunks: fullPrefChunks,
+		prefTailMask:   prefTailMask,
+		charMask:       charMask,
+		allMask:        allMask,
+		wordID:         wordID,
+		dupIDs:         dupIDs,
+	}
+}
+
+func (b *wordBucket) countPref(bs []uint64, firstNZ, lastNZ int) int {
+	if b.numPref == 0 || firstNZ < 0 {
+		return 0
+	}
+	prefCnt := 0
+	limit := min(lastNZ, b.fullPrefChunks-1)
+	for k := firstNZ; k <= limit; k++ {
+		prefCnt += bits.OnesCount64(bs[k])
+	}
+	if b.prefTailMask != 0 && b.fullPrefChunks >= firstNZ && b.fullPrefChunks <= lastNZ {
+		prefCnt += bits.OnesCount64(bs[b.fullPrefChunks] & b.prefTailMask)
+	}
+	return prefCnt
+}
+
+// Words represents an immutable set of possible lines filled with any one of a subset of
+// fixed-length words, backed by a pointer-free uint64 bitset over a shared wordBucket.
+type Words struct {
+	bucket    *wordBucket
+	bits      []uint64
+	count     int
+	prefCount int
+	firstNZ   int
+	lastNZ    int
 }
 
 func MakeWordsFromPreferredAndObscure(preferred, obscure []string, numLetters int) PossibleLines {
@@ -157,8 +287,18 @@ func MakeWordsFromPreferredAndObscure(preferred, obscure []string, numLetters in
 	if len(preferred) == 0 && len(obscure) == 1 {
 		return MakeDefinite(ConcreteLine{Line: []rune(obscure[0]), Words: []string{obscure[0]}})
 	}
-	// Lazily allocate letterMasks on first use to avoid upfront cost when not needed.
-	return &Words{allWords: append(preferred, obscure...), obscureIdx: len(preferred)}
+	all := make([]string, len(preferred)+len(obscure))
+	copy(all, preferred)
+	copy(all[len(preferred):], obscure)
+	b := newWordBucket(all, len(preferred))
+	return &Words{
+		bucket:    b,
+		bits:      b.allMask,
+		count:     len(all),
+		prefCount: b.numPref,
+		firstNZ:   0,
+		lastNZ:    b.numChunks - 1,
+	}
 }
 
 func MakeWords(allWords []string, obscureIdx int, numLetters int) PossibleLines {
@@ -168,34 +308,141 @@ func MakeWords(allWords []string, obscureIdx int, numLetters int) PossibleLines 
 	if len(allWords) == 1 {
 		return MakeDefinite(ConcreteLine{Line: []rune(allWords[0]), Words: []string{allWords[0]}})
 	}
-	// Lazily allocate letterMasks on first use to avoid upfront cost when not needed.
-	return &Words{allWords: allWords, obscureIdx: obscureIdx}
+	b := newWordBucket(allWords, obscureIdx)
+	return &Words{
+		bucket:    b,
+		bits:      b.allMask,
+		count:     len(allWords),
+		prefCount: b.numPref,
+		firstNZ:   0,
+		lastNZ:    b.numChunks - 1,
+	}
+}
+
+func makeWordsFromBitset(b *wordBucket, bs []uint64, count, firstNZ, lastNZ int) PossibleLines {
+	if count == 0 {
+		return MakeImpossible(b.wordLen)
+	}
+	if count == 1 {
+		idx := (firstNZ << 6) + bits.TrailingZeros64(bs[firstNZ])
+		w := b.words[idx]
+		return MakeDefinite(ConcreteLine{Line: []rune(w), Words: []string{w}})
+	}
+	return &Words{
+		bucket:    b,
+		bits:      bs,
+		count:     count,
+		prefCount: b.countPref(bs, firstNZ, lastNZ),
+		firstNZ:   firstNZ,
+		lastNZ:    lastNZ,
+	}
 }
 
 func (w *Words) NumLetters() int {
-	return len(w.allWords[0])
+	return w.bucket.wordLen
 }
 
 func (w *Words) MaxPossibilities() int64 {
-	return int64(len(w.allWords))
+	return int64(w.count)
+}
+
+func (w *Words) PrefPossibilities() int64 {
+	return int64(w.prefCount)
+}
+
+func (w *Words) MinBlocks() int {
+	return 0
+}
+
+func (w *Words) FilterMaxBlocks(maxBlocks int) PossibleLines {
+	if maxBlocks < 0 {
+		return MakeImpossible(w.bucket.wordLen)
+	}
+	return w
 }
 
 func (w *Words) CharsAt(accumulate *CharSet, index int) {
-	if accumulate.IsFull() || (!accumulate.Contains(kBlocked) && (accumulate.Count()+1) == accumulate.Capacity()) {
+	missing := (allLettersBits &^ accumulate.bits) >> 1
+	if missing == 0 {
 		return
 	}
-	// Build masks lazily.
-	if w.letterMasks == nil {
-		w.letterMasks = make([]CharSet, w.NumLetters())
+	if w.count <= 8 {
+		words := w.bucket.words
+		for k := w.firstNZ; k <= w.lastNZ; k++ {
+			wb := w.bits[k]
+			base := k << 6
+			for wb != 0 {
+				tz := bits.TrailingZeros64(wb)
+				wb &= wb - 1
+				accumulate.addUnchecked(rune(words[base+tz][index]))
+			}
+		}
+		return
 	}
-	if w.letterMasks[index].bits == 0 {
-		w.letterMasks[index] = CharSet{}
-		for _, word := range w.allWords {
-			r := rune(word[index])
-			w.letterMasks[index].Add(r)
+	posMasks := &w.bucket.charMask[index]
+	for m := missing; m != 0; m &= m - 1 {
+		c := bits.TrailingZeros32(m)
+		cm := posMasks[c]
+		for k := w.firstNZ; k <= w.lastNZ; k++ {
+			if w.bits[k]&cm[k] != 0 {
+				accumulate.bits |= uint32(1) << uint(c+1)
+				break
+			}
 		}
 	}
-	accumulate.AddAll(&w.letterMasks[index])
+}
+
+func (w *Words) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
+	if w.count <= 32 {
+		words := w.bucket.words
+		numPref := w.bucket.numPref
+		for k := w.firstNZ; k <= w.lastNZ; k++ {
+			wb := w.bits[k]
+			base := k << 6
+			for wb != 0 {
+				tz := bits.TrailingZeros64(wb)
+				wb &= wb - 1
+				wi := base + tz
+				b := int(words[wi][index] - minChar)
+				counts[b] = satAdd(counts[b], 1)
+				if wi < numPref {
+					prefCounts[b] = satAdd(prefCounts[b], 1)
+				}
+			}
+		}
+		return
+	}
+
+	posMasks := &w.bucket.charMask[index]
+	fullPref := w.bucket.fullPrefChunks
+	prefTail := w.bucket.prefTailMask
+	hasPref := w.prefCount > 0
+
+	for c := range 26 {
+		cm := posMasks[c]
+		var tot, pref int64
+		for k := w.firstNZ; k <= w.lastNZ; k++ {
+			v := w.bits[k] & cm[k]
+			if v == 0 {
+				continue
+			}
+			ones := int64(bits.OnesCount64(v))
+			tot += ones
+			if hasPref {
+				if k < fullPref {
+					pref += ones
+				} else if k == fullPref && prefTail != 0 {
+					pref += int64(bits.OnesCount64(v & prefTail))
+				}
+			}
+		}
+		if tot > 0 {
+			counts[c+1] = satAdd(counts[c+1], tot)
+			if pref > 0 {
+				prefCounts[c+1] = satAdd(prefCounts[c+1], pref)
+			}
+		}
+	}
 }
 
 func (w *Words) DefinitelyBlockedAt(index int) bool {
@@ -203,246 +450,369 @@ func (w *Words) DefinitelyBlockedAt(index int) bool {
 }
 
 func (w *Words) DefiniteWords() []string {
-	if len(w.allWords) == 1 {
-		return []string{w.allWords[0]}
-	}
 	return nil
 }
 
 func (w *Words) FilterAny(constraint *CharSet, index int) PossibleLines {
-	if constraint.IsFull() || (!constraint.Contains(kBlocked) && (constraint.Count()+1) == constraint.Capacity()) {
+	letters := constraint.bits & allLettersBits
+	if letters == allLettersBits {
 		return w
 	}
-
-	for _, memo := range w.filterAnyMemo {
-		if memo.result != nil && memo.index == index && memo.constraintBits == constraint.bits {
-			return memo.result
-		}
+	if letters == 0 {
+		return MakeImpossible(w.bucket.wordLen)
 	}
 
-	// If we have a mask and it is entirely contained by the constraint, nothing to filter.
-	if w.letterMasks != nil && w.letterMasks[index].bits != 0 {
-		mask := w.letterMasks[index]
-		if constraint.ContainsAll(&mask) {
-			return w
-		}
+	lBits := letters >> 1
+	nAllowed := bits.OnesCount32(lBits)
+	if nAllowed == 1 {
+		return w.Filter(rune('a'+bits.TrailingZeros32(lBits)), index)
 	}
 
-	// Count the number of words first before every allocating anything; we can lazily stop
-	// before allocations if return impossible or no change. Even if we have to allocate
-	// later, duplicating contraint.Contains() will be worth allocating exactly the right
-	// match count.
-	matchCount := 0
-	newNumPreferred := 0
-	for idx, word := range w.allWords {
-		if constraint.Contains(rune(word[index])) {
-			matchCount++
-			if idx < w.obscureIdx {
-				newNumPreferred++
+	posMasks := &w.bucket.charMask[index]
+	var stackBuf [256]uint64
+	var buf []uint64
+	if w.lastNZ < len(stackBuf) {
+		buf = stackBuf[:w.lastNZ+1]
+	} else {
+		buf = make([]uint64, w.lastNZ+1)
+	}
+
+	count := 0
+	newFirst, newLast := -1, -1
+	changed := false
+
+	if nAllowed > 13 {
+		// Fewer letters dropped than kept: use delta-ANDNOT.
+		dropBits := uint32(0x3ffffff) &^ lBits
+		for k := w.firstNZ; k <= w.lastNZ; k++ {
+			s := w.bits[k]
+			if s == 0 {
+				buf[k] = 0
+				continue
+			}
+			var drop uint64
+			for b := dropBits; b != 0; b &= b - 1 {
+				drop |= posMasks[bits.TrailingZeros32(b)][k]
+			}
+			v := s &^ drop
+			buf[k] = v
+			if v != s {
+				changed = true
+			}
+			if v != 0 {
+				if newFirst == -1 {
+					newFirst = k
+				}
+				newLast = k
+				count += bits.OnesCount64(v)
+			}
+		}
+	} else {
+		for k := w.firstNZ; k <= w.lastNZ; k++ {
+			s := w.bits[k]
+			if s == 0 {
+				buf[k] = 0
+				continue
+			}
+			var keep uint64
+			for b := lBits; b != 0; b &= b - 1 {
+				keep |= posMasks[bits.TrailingZeros32(b)][k]
+			}
+			v := s & keep
+			buf[k] = v
+			if v != s {
+				changed = true
+			}
+			if v != 0 {
+				if newFirst == -1 {
+					newFirst = k
+				}
+				newLast = k
+				count += bits.OnesCount64(v)
 			}
 		}
 	}
 
-	// All words matched the filter; no allocation or copy needed.
-	if matchCount == len(w.allWords) {
-		w.storeFilterAnyMemo(constraint.bits, index, w)
+	if !changed {
 		return w
 	}
-
-	if matchCount == 0 {
-		result := MakeImpossible(w.NumLetters())
-		w.storeFilterAnyMemo(constraint.bits, index, result)
-		return result
+	if count == 0 {
+		return MakeImpossible(w.bucket.wordLen)
 	}
-
-	filtered := make([]string, 0, matchCount)
-	for _, word := range w.allWords {
-		if constraint.Contains(rune(word[index])) {
-			filtered = append(filtered, word)
-		}
+	if count == 1 {
+		idx := (newFirst << 6) + bits.TrailingZeros64(buf[newFirst])
+		word := w.bucket.words[idx]
+		return MakeDefinite(ConcreteLine{Line: []rune(word), Words: []string{word}})
 	}
-
-	result := MakeWords(filtered, newNumPreferred, w.NumLetters())
-	w.storeFilterAnyMemo(constraint.bits, index, result)
-	return result
-}
-
-func (w *Words) storeFilterAnyMemo(constraintBits uint32, index int, result PossibleLines) {
-	memoIdx := w.filterAnyMemoNext % uint8(len(w.filterAnyMemo))
-	w.filterAnyMemo[memoIdx] = filterAnyMemoEntry{
-		constraintBits: constraintBits,
-		index:          index,
-		result:         result,
-	}
-	w.filterAnyMemoNext++
+	dst := make([]uint64, newLast+1)
+	copy(dst[newFirst:newLast+1], buf[newFirst:newLast+1])
+	return makeWordsFromBitset(w.bucket, dst, count, newFirst, newLast)
 }
 
 func (w *Words) Filter(constraint rune, index int) PossibleLines {
-	if constraint == kBlocked {
-		return MakeImpossible(w.NumLetters())
+	if constraint < 'a' || constraint > 'z' {
+		return MakeImpossible(w.bucket.wordLen)
+	}
+	cm := w.bucket.charMask[index][constraint-'a']
+	var stackBuf [256]uint64
+	var buf []uint64
+	if w.lastNZ < len(stackBuf) {
+		buf = stackBuf[:w.lastNZ+1]
+	} else {
+		buf = make([]uint64, w.lastNZ+1)
 	}
 
-	for _, memo := range w.filterMemo {
-		if memo.result != nil && memo.index == index && memo.constraint == constraint {
-			return memo.result
+	count := 0
+	newFirst, newLast := -1, -1
+	changed := false
+
+	for k := w.firstNZ; k <= w.lastNZ; k++ {
+		s := w.bits[k]
+		if s == 0 {
+			buf[k] = 0
+			continue
 		}
-	}
-
-	matchCount := 0
-	newNumPreferred := 0
-	for idx, word := range w.allWords {
-		if rune(word[index]) == constraint {
-			matchCount++
-			if idx < w.obscureIdx {
-				newNumPreferred++
+		v := s & cm[k]
+		buf[k] = v
+		if v != s {
+			changed = true
+		}
+		if v != 0 {
+			if newFirst == -1 {
+				newFirst = k
 			}
+			newLast = k
+			count += bits.OnesCount64(v)
 		}
 	}
 
-	if matchCount == len(w.allWords) {
-		w.storeFilterMemo(constraint, index, w)
+	if !changed {
 		return w
 	}
-
-	if matchCount == 0 {
-		result := MakeImpossible(w.NumLetters())
-		w.storeFilterMemo(constraint, index, result)
-		return result
+	if count == 0 {
+		return MakeImpossible(w.bucket.wordLen)
 	}
-
-	filtered := make([]string, 0, matchCount)
-	for _, word := range w.allWords {
-		if rune(word[index]) == constraint {
-			filtered = append(filtered, word)
-		}
+	if count == 1 {
+		idx := (newFirst << 6) + bits.TrailingZeros64(buf[newFirst])
+		word := w.bucket.words[idx]
+		return MakeDefinite(ConcreteLine{Line: []rune(word), Words: []string{word}})
 	}
-
-	result := MakeWords(filtered, newNumPreferred, w.NumLetters())
-	w.storeFilterMemo(constraint, index, result)
-	return result
-}
-
-func (w *Words) storeFilterMemo(constraint rune, index int, result PossibleLines) {
-	memoIdx := w.filterMemoNext % uint8(len(w.filterMemo))
-	w.filterMemo[memoIdx] = filterMemoEntry{
-		constraint: constraint,
-		index:      index,
-		result:     result,
-	}
-	w.filterMemoNext++
+	dst := make([]uint64, newLast+1)
+	copy(dst[newFirst:newLast+1], buf[newFirst:newLast+1])
+	return makeWordsFromBitset(w.bucket, dst, count, newFirst, newLast)
 }
 
 func (w *Words) RemoveWordOptions(words []string) PossibleLines {
-	// Figure out if any (or both) lists need filtering. For any that doesn't,
-	// we don't need to allocate a new list.
-	needsFiltering := slices.ContainsFunc(words, func(word string) bool {
-		if len(word) != w.NumLetters() {
-			return false
+	var toClear []int
+	b := w.bucket
+	for _, rem := range words {
+		if len(rem) != b.wordLen {
+			continue
 		}
-		return slices.Contains(w.allWords, word)
-	})
-
-	if !needsFiltering {
-		return w
-	}
-
-	var fp []string
-	fPreferred := 0
-
-	fp = make([]string, 0, len(w.allWords)-1)
-	for idx, p := range w.allWords {
-		if !slices.Contains(words, p) {
-			fp = append(fp, p)
-			if idx < w.obscureIdx {
-				fPreferred++
+		id, ok := b.wordID[rem]
+		if !ok {
+			continue
+		}
+		if dups := b.dupIDs[rem]; len(dups) > 0 {
+			for _, d := range dups {
+				ch := d >> 6
+				if ch >= w.firstNZ && ch <= w.lastNZ && w.bits[ch]&(uint64(1)<<uint(d&63)) != 0 {
+					toClear = append(toClear, d)
+				}
+			}
+		} else {
+			ch := id >> 6
+			if ch >= w.firstNZ && ch <= w.lastNZ && w.bits[ch]&(uint64(1)<<uint(id&63)) != 0 {
+				toClear = append(toClear, id)
 			}
 		}
 	}
+	if len(toClear) == 0 {
+		return w
+	}
 
-	return MakeWords(fp, fPreferred, w.NumLetters())
+	dst := make([]uint64, w.lastNZ+1)
+	copy(dst[w.firstNZ:w.lastNZ+1], w.bits[w.firstNZ:w.lastNZ+1])
+	cnt := w.count
+	for _, id := range toClear {
+		chunk := id >> 6
+		bit := uint64(1) << uint(id&63)
+		if dst[chunk]&bit != 0 {
+			dst[chunk] &^= bit
+			cnt--
+		}
+	}
+	if cnt == 0 {
+		return MakeImpossible(b.wordLen)
+	}
+	fnz, lnz := w.firstNZ, w.lastNZ
+	for fnz <= lnz && dst[fnz] == 0 {
+		fnz++
+	}
+	for lnz >= fnz && dst[lnz] == 0 {
+		lnz--
+	}
+	return makeWordsFromBitset(b, dst[:lnz+1], cnt, fnz, lnz)
 }
 
 func (w *Words) FirstOrNull() *ConcreteLine {
-	if len(w.allWords) == 0 {
+	if w.count == 0 || w.firstNZ < 0 {
 		return nil
 	}
-	return &ConcreteLine{Line: []rune(w.allWords[0]), Words: []string{w.allWords[0]}}
+	idx := (w.firstNZ << 6) + bits.TrailingZeros64(w.bits[w.firstNZ])
+	s := w.bucket.words[idx]
+	return &ConcreteLine{Line: []rune(s), Words: []string{s}}
 }
 
 func (w *Words) Iterate() iter.Seq[ConcreteLine] {
 	return func(yield func(ConcreteLine) bool) {
-		for _, word := range w.allWords {
-			if !yield(ConcreteLine{Line: []rune(word), Words: []string{word}}) {
-				return
+		words := w.bucket.words
+		for k := w.firstNZ; k <= w.lastNZ; k++ {
+			wb := w.bits[k]
+			base := k << 6
+			for wb != 0 {
+				tz := bits.TrailingZeros64(wb)
+				wb &= wb - 1
+				s := words[base+tz]
+				if !yield(ConcreteLine{Line: []rune(s), Words: []string{s}}) {
+					return
+				}
 			}
 		}
 	}
 }
 
 func (w *Words) MakeChoice() ChoiceStep {
-	if w.MaxPossibilities() <= 1 {
+	if w.count <= 1 {
 		panic("Cannot call MakeChoice on entity with 1 or less options")
 	}
 
-	// Simply split allWords in half, and adjust obscureIdx accordingly.
-	w1, w2 := w.allWords[:len(w.allWords)/2], w.allWords[len(w.allWords)/2:]
-	var w1Idx, w2Idx int
-	if w.obscureIdx < len(w1) {
-		w1Idx = w.obscureIdx
-		w2Idx = 0
-	} else {
-		w1Idx = len(w1)
-		w2Idx = w.obscureIdx - len(w1)
+	n := len(w.bits)
+	left := make([]uint64, n)
+	right := make([]uint64, n)
+	target := w.count / 2
+	lCount, rCount := 0, 0
+	lFirst, lLast := -1, -1
+	rFirst, rLast := -1, -1
+
+	taken := 0
+	for k := w.firstNZ; k <= w.lastNZ; k++ {
+		wb := w.bits[k]
+		if wb == 0 {
+			continue
+		}
+		if taken >= target {
+			right[k] = wb
+			if rFirst == -1 {
+				rFirst = k
+			}
+			rLast = k
+			rCount += bits.OnesCount64(wb)
+			continue
+		}
+		c := bits.OnesCount64(wb)
+		if taken+c <= target {
+			left[k] = wb
+			if lFirst == -1 {
+				lFirst = k
+			}
+			lLast = k
+			lCount += c
+			taken += c
+		} else {
+			need := target - taken
+			var lw uint64
+			rem := wb
+			for range need {
+				lsb := rem & -rem
+				lw |= lsb
+				rem &^= lsb
+			}
+			left[k] = lw
+			if lFirst == -1 {
+				lFirst = k
+			}
+			lLast = k
+			lCount += need
+			taken += need
+
+			right[k] = rem
+			if rFirst == -1 {
+				rFirst = k
+			}
+			rLast = k
+			rCount += c - need
+		}
 	}
 
 	return ChoiceStep{
-		Choice:    MakeWords(w1, w1Idx, w.NumLetters()),
-		Remaining: MakeWords(w2, w2Idx, w.NumLetters()),
+		Choice:    makeWordsFromBitset(w.bucket, left, lCount, lFirst, lLast),
+		Remaining: makeWordsFromBitset(w.bucket, right, rCount, rFirst, rLast),
 	}
-}
-
-func arrayStr(arr []string) string {
-	const maxPrint = 3
-
-	if len(arr) == 0 {
-		return "[]"
-	}
-	if len(arr) <= maxPrint {
-		return fmt.Sprintf("[%s]", strings.Join(arr, ", "))
-	}
-
-	print, rest := arr[:maxPrint], arr[maxPrint:]
-	return fmt.Sprintf("[%s, ...%d]", strings.Join(print, ", "), len(rest))
 }
 
 func (w *Words) String() string {
-	return fmt.Sprintf("Words(%s, %s)", arrayStr(w.allWords[0:w.obscureIdx]), arrayStr(w.allWords[w.obscureIdx:]))
+	const limit = 10
+	var pref, obsc []string
+	words := w.bucket.words
+	numPref := w.bucket.numPref
+	for k := w.firstNZ; k <= w.lastNZ; k++ {
+		wb := w.bits[k]
+		base := k << 6
+		for wb != 0 {
+			tz := bits.TrailingZeros64(wb)
+			wb &= wb - 1
+			wi := base + tz
+			if wi < numPref {
+				if len(pref) < limit {
+					pref = append(pref, words[wi])
+				}
+			} else if len(obsc) < limit {
+				obsc = append(obsc, words[wi])
+			}
+		}
+	}
+	return fmt.Sprintf("Words(%d: pref=%v, obsc=%v)", w.count, pref, obsc)
 }
 
-// BlockBefore represents a line that has a blocked cell at the beginning.
+// ============================================================================
+// BlockBefore
+// ============================================================================
+
+// BlockBefore represents a set of possible lines that start with a blocked cell,
+// followed by a smaller set of possible lines.
 type BlockBefore struct {
-	lines PossibleLines
-
-	filterAnyMemo     [1]filterAnyMemoEntry
-	filterAnyMemoNext uint8
-
-	filterMemo     [1]filterMemoEntry
-	filterMemoNext uint8
+	lines     PossibleLines
+	minBlocks int
 }
 
 func MakeBlockBefore(lines PossibleLines) PossibleLines {
 	if isImpossible(lines) {
 		return MakeImpossible(lines.NumLetters() + 1)
 	}
-	return &BlockBefore{lines: lines}
+	return &BlockBefore{lines: lines, minBlocks: 1 + lines.MinBlocks()}
 }
 
-func (b *BlockBefore) NumLetters() int {
-	return 1 + b.lines.NumLetters()
+func (b *BlockBefore) build(newLines PossibleLines) PossibleLines {
+	if isImpossible(newLines) {
+		return MakeImpossible(b.NumLetters())
+	}
+	if newLines == b.lines {
+		return b
+	}
+	return &BlockBefore{lines: newLines, minBlocks: 1 + newLines.MinBlocks()}
 }
 
-func (b *BlockBefore) MaxPossibilities() int64 {
-	return b.lines.MaxPossibilities()
+func (b *BlockBefore) NumLetters() int          { return 1 + b.lines.NumLetters() }
+func (b *BlockBefore) MaxPossibilities() int64  { return b.lines.MaxPossibilities() }
+func (b *BlockBefore) PrefPossibilities() int64 { return b.lines.PrefPossibilities() }
+func (b *BlockBefore) MinBlocks() int           { return b.minBlocks }
+
+func (b *BlockBefore) FilterMaxBlocks(maxBlocks int) PossibleLines {
+	if maxBlocks < b.minBlocks {
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(b.lines.FilterMaxBlocks(maxBlocks - 1))
 }
 
 func (b *BlockBefore) CharsAt(accumulate *CharSet, index int) {
@@ -450,10 +820,19 @@ func (b *BlockBefore) CharsAt(accumulate *CharSet, index int) {
 		return
 	}
 	if index == 0 {
-		accumulate.Add(kBlocked)
+		accumulate.bits |= blockBit
 	} else {
 		b.lines.CharsAt(accumulate, index-1)
 	}
+}
+
+func (b *BlockBefore) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
+	if index == 0 {
+		counts[0] = satAdd(counts[0], b.lines.MaxPossibilities())
+		prefCounts[0] = satAdd(prefCounts[0], b.lines.PrefPossibilities())
+		return
+	}
+	b.lines.CharCountsAt(counts, prefCounts, index-1)
 }
 
 func (b *BlockBefore) DefinitelyBlockedAt(index int) bool {
@@ -467,47 +846,17 @@ func (b *BlockBefore) DefiniteWords() []string {
 	return b.lines.DefiniteWords()
 }
 
-func (b *BlockBefore) build(inner PossibleLines) PossibleLines {
-	if isImpossible(inner) {
-		return MakeImpossible(b.NumLetters())
-	}
-	if inner == b.lines {
-		return b
-	}
-	return &BlockBefore{lines: inner}
-}
-
 func (b *BlockBefore) FilterAny(constraint *CharSet, index int) PossibleLines {
 	if constraint.IsFull() {
 		return b
 	}
-
 	if index == 0 {
-		if constraint.Contains(kBlocked) {
+		if constraint.HasBlock() {
 			return b
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-
-	for _, memo := range b.filterAnyMemo {
-		if memo.result != nil && memo.index == index && memo.constraintBits == constraint.bits {
-			return memo.result
-		}
-	}
-
-	result := b.build(b.lines.FilterAny(constraint, index-1))
-	b.storeFilterAnyMemo(constraint.bits, index, result)
-	return result
-}
-
-func (b *BlockBefore) storeFilterAnyMemo(constraintBits uint32, index int, result PossibleLines) {
-	memoIdx := b.filterAnyMemoNext % uint8(len(b.filterAnyMemo))
-	b.filterAnyMemo[memoIdx] = filterAnyMemoEntry{
-		constraintBits: constraintBits,
-		index:          index,
-		result:         result,
-	}
-	b.filterAnyMemoNext++
+	return b.build(b.lines.FilterAny(constraint, index-1))
 }
 
 func (b *BlockBefore) Filter(constraint rune, index int) PossibleLines {
@@ -517,26 +866,7 @@ func (b *BlockBefore) Filter(constraint rune, index int) PossibleLines {
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-
-	for _, memo := range b.filterMemo {
-		if memo.result != nil && memo.index == index && memo.constraint == constraint {
-			return memo.result
-		}
-	}
-
-	result := b.build(b.lines.Filter(constraint, index-1))
-	b.storeFilterMemo(constraint, index, result)
-	return result
-}
-
-func (b *BlockBefore) storeFilterMemo(constraint rune, index int, result PossibleLines) {
-	memoIdx := b.filterMemoNext % uint8(len(b.filterMemo))
-	b.filterMemo[memoIdx] = filterMemoEntry{
-		constraint: constraint,
-		index:      index,
-		result:     result,
-	}
-	b.filterMemoNext++
+	return b.build(b.lines.Filter(constraint, index-1))
 }
 
 func (b *BlockBefore) RemoveWordOptions(words []string) PossibleLines {
@@ -544,28 +874,34 @@ func (b *BlockBefore) RemoveWordOptions(words []string) PossibleLines {
 }
 
 func (b *BlockBefore) FirstOrNull() *ConcreteLine {
-	c := b.lines.FirstOrNull()
-	if c == nil {
+	first := b.lines.FirstOrNull()
+	if first == nil {
 		return nil
 	}
-	return &ConcreteLine{Line: append([]rune{kBlocked}, c.Line...), Words: c.Words}
+	line := make([]rune, 1+len(first.Line))
+	line[0] = kBlocked
+	copy(line[1:], first.Line)
+	return &ConcreteLine{Line: line, Words: slices.Clone(first.Words)}
+}
+
+func (b *BlockBefore) Iterate() iter.Seq[ConcreteLine] {
+	return func(yield func(ConcreteLine) bool) {
+		for l := range b.lines.Iterate() {
+			line := make([]rune, 1+len(l.Line))
+			line[0] = kBlocked
+			copy(line[1:], l.Line)
+			if !yield(ConcreteLine{Line: line, Words: slices.Clone(l.Words)}) {
+				return
+			}
+		}
+	}
 }
 
 func (b *BlockBefore) MakeChoice() ChoiceStep {
 	c := b.lines.MakeChoice()
 	return ChoiceStep{
-		Choice:    &BlockBefore{lines: c.Choice},
-		Remaining: &BlockBefore{lines: c.Remaining},
-	}
-}
-
-func (b *BlockBefore) Iterate() iter.Seq[ConcreteLine] {
-	return func(yield func(ConcreteLine) bool) {
-		for line := range b.lines.Iterate() {
-			if !yield(ConcreteLine{Line: append([]rune{kBlocked}, line.Line...), Words: line.Words}) {
-				return
-			}
-		}
+		Choice:    MakeBlockBefore(c.Choice),
+		Remaining: MakeBlockBefore(c.Remaining),
 	}
 }
 
@@ -573,30 +909,44 @@ func (b *BlockBefore) String() string {
 	return fmt.Sprintf("BlockBefore(%s)", b.lines.String())
 }
 
-// BlockAfter represents a line that has a blocked cell at the end.
+// ============================================================================
+// BlockAfter
+// ============================================================================
+
+// BlockAfter represents a set of possible lines that end with a blocked cell,
+// preceded by a smaller set of possible lines.
 type BlockAfter struct {
-	lines PossibleLines
-
-	filterAnyMemo     [1]filterAnyMemoEntry
-	filterAnyMemoNext uint8
-
-	filterMemo     [1]filterMemoEntry
-	filterMemoNext uint8
+	lines     PossibleLines
+	minBlocks int
 }
 
 func MakeBlockAfter(lines PossibleLines) PossibleLines {
 	if isImpossible(lines) {
 		return MakeImpossible(lines.NumLetters() + 1)
 	}
-	return &BlockAfter{lines: lines}
+	return &BlockAfter{lines: lines, minBlocks: 1 + lines.MinBlocks()}
 }
 
-func (b *BlockAfter) NumLetters() int {
-	return 1 + b.lines.NumLetters()
+func (b *BlockAfter) build(newLines PossibleLines) PossibleLines {
+	if isImpossible(newLines) {
+		return MakeImpossible(b.NumLetters())
+	}
+	if newLines == b.lines {
+		return b
+	}
+	return &BlockAfter{lines: newLines, minBlocks: 1 + newLines.MinBlocks()}
 }
 
-func (b *BlockAfter) MaxPossibilities() int64 {
-	return b.lines.MaxPossibilities()
+func (b *BlockAfter) NumLetters() int          { return 1 + b.lines.NumLetters() }
+func (b *BlockAfter) MaxPossibilities() int64  { return b.lines.MaxPossibilities() }
+func (b *BlockAfter) PrefPossibilities() int64 { return b.lines.PrefPossibilities() }
+func (b *BlockAfter) MinBlocks() int           { return b.minBlocks }
+
+func (b *BlockAfter) FilterMaxBlocks(maxBlocks int) PossibleLines {
+	if maxBlocks < b.minBlocks {
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(b.lines.FilterMaxBlocks(maxBlocks - 1))
 }
 
 func (b *BlockAfter) CharsAt(accumulate *CharSet, index int) {
@@ -604,10 +954,19 @@ func (b *BlockAfter) CharsAt(accumulate *CharSet, index int) {
 		return
 	}
 	if index == b.lines.NumLetters() {
-		accumulate.Add(kBlocked)
+		accumulate.bits |= blockBit
 	} else {
 		b.lines.CharsAt(accumulate, index)
 	}
+}
+
+func (b *BlockAfter) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
+	if index == b.lines.NumLetters() {
+		counts[0] = satAdd(counts[0], b.lines.MaxPossibilities())
+		prefCounts[0] = satAdd(prefCounts[0], b.lines.PrefPossibilities())
+		return
+	}
+	b.lines.CharCountsAt(counts, prefCounts, index)
 }
 
 func (b *BlockAfter) DefinitelyBlockedAt(index int) bool {
@@ -621,47 +980,17 @@ func (b *BlockAfter) DefiniteWords() []string {
 	return b.lines.DefiniteWords()
 }
 
-func (b *BlockAfter) build(inner PossibleLines) PossibleLines {
-	if isImpossible(inner) {
-		return MakeImpossible(b.NumLetters())
-	}
-	if inner == b.lines {
-		return b
-	}
-	return &BlockAfter{lines: inner}
-}
-
 func (b *BlockAfter) FilterAny(constraint *CharSet, index int) PossibleLines {
 	if constraint.IsFull() {
 		return b
 	}
-
 	if index == b.lines.NumLetters() {
-		if constraint.Contains(kBlocked) {
+		if constraint.HasBlock() {
 			return b
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-
-	for _, memo := range b.filterAnyMemo {
-		if memo.result != nil && memo.index == index && memo.constraintBits == constraint.bits {
-			return memo.result
-		}
-	}
-
-	result := b.build(b.lines.FilterAny(constraint, index))
-	b.storeFilterAnyMemo(constraint.bits, index, result)
-	return result
-}
-
-func (b *BlockAfter) storeFilterAnyMemo(constraintBits uint32, index int, result PossibleLines) {
-	memoIdx := b.filterAnyMemoNext % uint8(len(b.filterAnyMemo))
-	b.filterAnyMemo[memoIdx] = filterAnyMemoEntry{
-		constraintBits: constraintBits,
-		index:          index,
-		result:         result,
-	}
-	b.filterAnyMemoNext++
+	return b.build(b.lines.FilterAny(constraint, index))
 }
 
 func (b *BlockAfter) Filter(constraint rune, index int) PossibleLines {
@@ -671,35 +1000,7 @@ func (b *BlockAfter) Filter(constraint rune, index int) PossibleLines {
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-
-	for _, memo := range b.filterMemo {
-		if memo.result != nil && memo.index == index && memo.constraint == constraint {
-			return memo.result
-		}
-	}
-
-	var result PossibleLines
-	if index == b.lines.NumLetters() {
-		if constraint == kBlocked {
-			result = b
-		} else {
-			result = MakeImpossible(b.NumLetters())
-		}
-	} else {
-		result = b.build(b.lines.Filter(constraint, index))
-	}
-	b.storeFilterMemo(constraint, index, result)
-	return result
-}
-
-func (b *BlockAfter) storeFilterMemo(constraint rune, index int, result PossibleLines) {
-	memoIdx := b.filterMemoNext % uint8(len(b.filterMemo))
-	b.filterMemo[memoIdx] = filterMemoEntry{
-		constraint: constraint,
-		index:      index,
-		result:     result,
-	}
-	b.filterMemoNext++
+	return b.build(b.lines.Filter(constraint, index))
 }
 
 func (b *BlockAfter) RemoveWordOptions(words []string) PossibleLines {
@@ -707,17 +1008,23 @@ func (b *BlockAfter) RemoveWordOptions(words []string) PossibleLines {
 }
 
 func (b *BlockAfter) FirstOrNull() *ConcreteLine {
-	c := b.lines.FirstOrNull()
-	if c == nil {
+	first := b.lines.FirstOrNull()
+	if first == nil {
 		return nil
 	}
-	return &ConcreteLine{Line: append(c.Line, kBlocked), Words: c.Words}
+	line := make([]rune, len(first.Line)+1)
+	copy(line, first.Line)
+	line[len(first.Line)] = kBlocked
+	return &ConcreteLine{Line: line, Words: slices.Clone(first.Words)}
 }
 
 func (b *BlockAfter) Iterate() iter.Seq[ConcreteLine] {
 	return func(yield func(ConcreteLine) bool) {
-		for line := range b.lines.Iterate() {
-			if !yield(ConcreteLine{Line: append(line.Line, kBlocked), Words: line.Words}) {
+		for l := range b.lines.Iterate() {
+			line := make([]rune, len(l.Line)+1)
+			copy(line, l.Line)
+			line[len(l.Line)] = kBlocked
+			if !yield(ConcreteLine{Line: line, Words: slices.Clone(l.Words)}) {
 				return
 			}
 		}
@@ -727,8 +1034,8 @@ func (b *BlockAfter) Iterate() iter.Seq[ConcreteLine] {
 func (b *BlockAfter) MakeChoice() ChoiceStep {
 	c := b.lines.MakeChoice()
 	return ChoiceStep{
-		Choice:    &BlockAfter{lines: c.Choice},
-		Remaining: &BlockAfter{lines: c.Remaining},
+		Choice:    MakeBlockAfter(c.Choice),
+		Remaining: MakeBlockAfter(c.Remaining),
 	}
 }
 
@@ -736,48 +1043,181 @@ func (b *BlockAfter) String() string {
 	return fmt.Sprintf("BlockAfter(%s)", b.lines.String())
 }
 
-// BlockBetween represents a line that has a blocked cell in the middle.
+// ============================================================================
+// TrailingBlocks (Canonical representation of a line followed by k blocks)
+// ============================================================================
+
+// TrailingBlocks represents a set of possible lines followed by `trailing` consecutive blocked cells.
+// Used by the canonical right-linear grammar to replace chains of nested BlockAfter nodes.
+type TrailingBlocks struct {
+	lines     PossibleLines
+	trailing  int
+	minBlocks int
+}
+
+func MakeTrailingBlocks(lines PossibleLines, trailing int) PossibleLines {
+	if trailing <= 0 {
+		return lines
+	}
+	if isImpossible(lines) {
+		return MakeImpossible(lines.NumLetters() + trailing)
+	}
+	return &TrailingBlocks{
+		lines:     lines,
+		trailing:  trailing,
+		minBlocks: trailing + lines.MinBlocks(),
+	}
+}
+
+func (t *TrailingBlocks) build(newLines PossibleLines) PossibleLines {
+	if isImpossible(newLines) {
+		return MakeImpossible(t.NumLetters())
+	}
+	if newLines == t.lines {
+		return t
+	}
+	return &TrailingBlocks{
+		lines:     newLines,
+		trailing:  t.trailing,
+		minBlocks: t.trailing + newLines.MinBlocks(),
+	}
+}
+
+func (t *TrailingBlocks) NumLetters() int          { return t.lines.NumLetters() + t.trailing }
+func (t *TrailingBlocks) MaxPossibilities() int64  { return t.lines.MaxPossibilities() }
+func (t *TrailingBlocks) PrefPossibilities() int64 { return t.lines.PrefPossibilities() }
+func (t *TrailingBlocks) MinBlocks() int           { return t.minBlocks }
+
+func (t *TrailingBlocks) FilterMaxBlocks(maxBlocks int) PossibleLines {
+	if maxBlocks < t.minBlocks {
+		return MakeImpossible(t.NumLetters())
+	}
+	return t.build(t.lines.FilterMaxBlocks(maxBlocks - t.trailing))
+}
+
+func (t *TrailingBlocks) CharsAt(accumulate *CharSet, index int) {
+	if accumulate.IsFull() {
+		return
+	}
+	if index >= t.lines.NumLetters() {
+		accumulate.bits |= blockBit
+		return
+	}
+	t.lines.CharsAt(accumulate, index)
+}
+
+func (t *TrailingBlocks) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
+	if index >= t.lines.NumLetters() {
+		counts[0] = satAdd(counts[0], t.lines.MaxPossibilities())
+		prefCounts[0] = satAdd(prefCounts[0], t.lines.PrefPossibilities())
+		return
+	}
+	t.lines.CharCountsAt(counts, prefCounts, index)
+}
+
+func (t *TrailingBlocks) DefinitelyBlockedAt(index int) bool {
+	if index >= t.lines.NumLetters() {
+		return true
+	}
+	return t.lines.DefinitelyBlockedAt(index)
+}
+
+func (t *TrailingBlocks) DefiniteWords() []string {
+	return t.lines.DefiniteWords()
+}
+
+func (t *TrailingBlocks) FilterAny(constraint *CharSet, index int) PossibleLines {
+	if constraint.IsFull() {
+		return t
+	}
+	if index >= t.lines.NumLetters() {
+		if constraint.HasBlock() {
+			return t
+		}
+		return MakeImpossible(t.NumLetters())
+	}
+	return t.build(t.lines.FilterAny(constraint, index))
+}
+
+func (t *TrailingBlocks) Filter(constraint rune, index int) PossibleLines {
+	if index >= t.lines.NumLetters() {
+		if constraint == kBlocked {
+			return t
+		}
+		return MakeImpossible(t.NumLetters())
+	}
+	return t.build(t.lines.Filter(constraint, index))
+}
+
+func (t *TrailingBlocks) RemoveWordOptions(words []string) PossibleLines {
+	return t.build(t.lines.RemoveWordOptions(words))
+}
+
+func (t *TrailingBlocks) FirstOrNull() *ConcreteLine {
+	first := t.lines.FirstOrNull()
+	if first == nil {
+		return nil
+	}
+	line := make([]rune, len(first.Line)+t.trailing)
+	copy(line, first.Line)
+	for i := len(first.Line); i < len(line); i++ {
+		line[i] = kBlocked
+	}
+	return &ConcreteLine{Line: line, Words: slices.Clone(first.Words)}
+}
+
+func (t *TrailingBlocks) Iterate() iter.Seq[ConcreteLine] {
+	return func(yield func(ConcreteLine) bool) {
+		for l := range t.lines.Iterate() {
+			line := make([]rune, len(l.Line)+t.trailing)
+			copy(line, l.Line)
+			for i := len(l.Line); i < len(line); i++ {
+				line[i] = kBlocked
+			}
+			if !yield(ConcreteLine{Line: line, Words: slices.Clone(l.Words)}) {
+				return
+			}
+		}
+	}
+}
+
+func (t *TrailingBlocks) MakeChoice() ChoiceStep {
+	c := t.lines.MakeChoice()
+	return ChoiceStep{
+		Choice:    MakeTrailingBlocks(c.Choice, t.trailing),
+		Remaining: MakeTrailingBlocks(c.Remaining, t.trailing),
+	}
+}
+
+func (t *TrailingBlocks) String() string {
+	return fmt.Sprintf("TrailingBlocks(%s, %d)", t.lines.String(), t.trailing)
+}
+
+// ============================================================================
+// BlockBetween
+// ============================================================================
+
+// BlockBetween represents a set of possible lines that consist of two smaller sets
+// of possible lines separated by a blocked cell.
 type BlockBetween struct {
-	first  PossibleLines
-	second PossibleLines
+	first     PossibleLines
+	second    PossibleLines
+	maxPoss   int64
+	prefPoss  int64
+	minBlocks int
 }
 
 func MakeBlockBetween(first, second PossibleLines) PossibleLines {
 	if isImpossible(first) || isImpossible(second) {
 		return MakeImpossible(first.NumLetters() + second.NumLetters() + 1)
 	}
-	return &BlockBetween{first: first, second: second}
-}
-
-func (b *BlockBetween) NumLetters() int {
-	return 1 + b.first.NumLetters() + b.second.NumLetters()
-}
-
-func (b *BlockBetween) MaxPossibilities() int64 {
-	return b.first.MaxPossibilities() * b.second.MaxPossibilities()
-}
-
-func (b *BlockBetween) CharsAt(accumulate *CharSet, index int) {
-	if accumulate.IsFull() {
-		return
+	return &BlockBetween{
+		first:     first,
+		second:    second,
+		maxPoss:   satMul(first.MaxPossibilities(), second.MaxPossibilities()),
+		prefPoss:  satMul(first.PrefPossibilities(), second.PrefPossibilities()),
+		minBlocks: 1 + first.MinBlocks() + second.MinBlocks(),
 	}
-	if index == b.first.NumLetters() {
-		accumulate.Add(kBlocked)
-	} else if index < b.first.NumLetters() {
-		b.first.CharsAt(accumulate, index)
-	} else {
-		b.second.CharsAt(accumulate, index-b.first.NumLetters()-1)
-	}
-}
-
-func (b *BlockBetween) DefinitelyBlockedAt(index int) bool {
-	if index == b.first.NumLetters() {
-		return true
-	}
-	if index < b.first.NumLetters() {
-		return b.first.DefinitelyBlockedAt(index)
-	}
-	return b.second.DefinitelyBlockedAt(index - b.first.NumLetters() - 1)
 }
 
 func (b *BlockBetween) build(first, second PossibleLines) PossibleLines {
@@ -787,53 +1227,135 @@ func (b *BlockBetween) build(first, second PossibleLines) PossibleLines {
 	if first == b.first && second == b.second {
 		return b
 	}
-	return &BlockBetween{first: first, second: second}
+	return &BlockBetween{
+		first:     first,
+		second:    second,
+		maxPoss:   satMul(first.MaxPossibilities(), second.MaxPossibilities()),
+		prefPoss:  satMul(first.PrefPossibilities(), second.PrefPossibilities()),
+		minBlocks: 1 + first.MinBlocks() + second.MinBlocks(),
+	}
+}
+
+func (b *BlockBetween) NumLetters() int          { return 1 + b.first.NumLetters() + b.second.NumLetters() }
+func (b *BlockBetween) MaxPossibilities() int64  { return b.maxPoss }
+func (b *BlockBetween) PrefPossibilities() int64 { return b.prefPoss }
+func (b *BlockBetween) MinBlocks() int           { return b.minBlocks }
+
+func (b *BlockBetween) FilterMaxBlocks(maxBlocks int) PossibleLines {
+	if maxBlocks < b.minBlocks {
+		return MakeImpossible(b.NumLetters())
+	}
+	rem := maxBlocks - 1
+	m1 := b.first.MinBlocks()
+	m2 := b.second.MinBlocks()
+	return b.build(b.first.FilterMaxBlocks(rem-m2), b.second.FilterMaxBlocks(rem-m1))
+}
+
+func (b *BlockBetween) CharsAt(accumulate *CharSet, index int) {
+	if accumulate.IsFull() {
+		return
+	}
+	fl := b.first.NumLetters()
+	if index == fl {
+		accumulate.bits |= blockBit
+	} else if index < fl {
+		b.first.CharsAt(accumulate, index)
+	} else {
+		b.second.CharsAt(accumulate, index-fl-1)
+	}
+}
+
+func (b *BlockBetween) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
+	fl := b.first.NumLetters()
+	if index == fl {
+		counts[0] = satAdd(counts[0], b.maxPoss)
+		prefCounts[0] = satAdd(prefCounts[0], b.prefPoss)
+		return
+	}
+	if index < fl {
+		var lc, lp [27]int64
+		b.first.CharCountsAt(&lc, &lp, index)
+		sMax := b.second.MaxPossibilities()
+		sPref := b.second.PrefPossibilities()
+		for i := range 27 {
+			if lc[i] > 0 {
+				counts[i] = satAdd(counts[i], satMul(lc[i], sMax))
+			}
+			if lp[i] > 0 && sPref > 0 {
+				prefCounts[i] = satAdd(prefCounts[i], satMul(lp[i], sPref))
+			}
+		}
+		return
+	}
+	var lc, lp [27]int64
+	b.second.CharCountsAt(&lc, &lp, index-fl-1)
+	fMax := b.first.MaxPossibilities()
+	fPref := b.first.PrefPossibilities()
+	for i := range 27 {
+		if lc[i] > 0 {
+			counts[i] = satAdd(counts[i], satMul(lc[i], fMax))
+		}
+		if lp[i] > 0 && fPref > 0 {
+			prefCounts[i] = satAdd(prefCounts[i], satMul(lp[i], fPref))
+		}
+	}
+}
+
+func (b *BlockBetween) DefinitelyBlockedAt(index int) bool {
+	fl := b.first.NumLetters()
+	if index == fl {
+		return true
+	}
+	if index < fl {
+		return b.first.DefinitelyBlockedAt(index)
+	}
+	return b.second.DefinitelyBlockedAt(index - fl - 1)
 }
 
 func (b *BlockBetween) DefiniteWords() []string {
-	return append(b.first.DefiniteWords(), b.second.DefiniteWords()...)
+	first := b.first.DefiniteWords()
+	second := b.second.DefiniteWords()
+	if len(first) == 0 {
+		return second
+	}
+	if len(second) == 0 {
+		return first
+	}
+	res := make([]string, len(first)+len(second))
+	copy(res, first)
+	copy(res[len(first):], second)
+	return res
 }
 
 func (b *BlockBetween) FilterAny(constraint *CharSet, index int) PossibleLines {
 	if constraint.IsFull() {
 		return b
 	}
-
-	if index == b.first.NumLetters() {
-		if constraint.Contains(kBlocked) {
+	fl := b.first.NumLetters()
+	if index == fl {
+		if constraint.HasBlock() {
 			return b
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-
-	f := b.first
-	s := b.second
-	if index < f.NumLetters() {
-		f = f.FilterAny(constraint, index)
-	} else {
-		s = s.FilterAny(constraint, index-f.NumLetters()-1)
+	if index < fl {
+		return b.build(b.first.FilterAny(constraint, index), b.second)
 	}
-
-	return b.build(f, s)
+	return b.build(b.first, b.second.FilterAny(constraint, index-fl-1))
 }
 
 func (b *BlockBetween) Filter(constraint rune, index int) PossibleLines {
-	if index == b.first.NumLetters() {
+	fl := b.first.NumLetters()
+	if index == fl {
 		if constraint == kBlocked {
 			return b
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-
-	f := b.first
-	s := b.second
-	if index < f.NumLetters() {
-		f = f.Filter(constraint, index)
-	} else {
-		s = s.Filter(constraint, index-f.NumLetters()-1)
+	if index < fl {
+		return b.build(b.first.Filter(constraint, index), b.second)
 	}
-
-	return b.build(f, s)
+	return b.build(b.first, b.second.Filter(constraint, index-fl-1))
 }
 
 func (b *BlockBetween) RemoveWordOptions(words []string) PossibleLines {
@@ -841,22 +1363,38 @@ func (b *BlockBetween) RemoveWordOptions(words []string) PossibleLines {
 }
 
 func (b *BlockBetween) FirstOrNull() *ConcreteLine {
-	f := b.first.FirstOrNull()
-	s := b.second.FirstOrNull()
-	if f == nil || s == nil {
+	first := b.first.FirstOrNull()
+	second := b.second.FirstOrNull()
+	if first == nil || second == nil {
 		return nil
 	}
-	return &ConcreteLine{Line: append(append(f.Line, kBlocked), s.Line...), Words: append(f.Words, s.Words...)}
+	line := make([]rune, len(first.Line)+1+len(second.Line))
+	copy(line, first.Line)
+	line[len(first.Line)] = kBlocked
+	copy(line[len(first.Line)+1:], second.Line)
+
+	words := make([]string, len(first.Words)+len(second.Words))
+	copy(words, first.Words)
+	copy(words[len(first.Words):], second.Words)
+
+	return &ConcreteLine{Line: line, Words: words}
 }
 
 func (b *BlockBetween) Iterate() iter.Seq[ConcreteLine] {
 	return func(yield func(ConcreteLine) bool) {
 		for first := range b.first.Iterate() {
 			for second := range b.second.Iterate() {
-				if !yield(ConcreteLine{
-					Line:  append(append(first.Line, kBlocked), second.Line...),
-					Words: append(first.Words, second.Words...),
-				}) {
+				// Allocate fresh slices every iteration to avoid aliasing overwrites.
+				line := make([]rune, len(first.Line)+1+len(second.Line))
+				copy(line, first.Line)
+				line[len(first.Line)] = kBlocked
+				copy(line[len(first.Line)+1:], second.Line)
+
+				words := make([]string, len(first.Words)+len(second.Words))
+				copy(words, first.Words)
+				copy(words[len(first.Words):], second.Words)
+
+				if !yield(ConcreteLine{Line: line, Words: words}) {
 					return
 				}
 			}
@@ -865,18 +1403,17 @@ func (b *BlockBetween) Iterate() iter.Seq[ConcreteLine] {
 }
 
 func (b *BlockBetween) MakeChoice() ChoiceStep {
-	if b.first.MaxPossibilities() > b.second.MaxPossibilities() {
-		firstChoice := b.first.MakeChoice()
+	if b.first.MaxPossibilities() > 1 {
+		c := b.first.MakeChoice()
 		return ChoiceStep{
-			Choice:    &BlockBetween{first: firstChoice.Choice, second: b.second},
-			Remaining: &BlockBetween{first: firstChoice.Remaining, second: b.second},
+			Choice:    MakeBlockBetween(c.Choice, b.second),
+			Remaining: MakeBlockBetween(c.Remaining, b.second),
 		}
 	}
-
-	secondChoice := b.second.MakeChoice()
+	c := b.second.MakeChoice()
 	return ChoiceStep{
-		Choice:    &BlockBetween{first: b.first, second: secondChoice.Choice},
-		Remaining: &BlockBetween{first: b.first, second: secondChoice.Remaining},
+		Choice:    MakeBlockBetween(b.first, c.Choice),
+		Remaining: MakeBlockBetween(b.first, c.Remaining),
 	}
 }
 
@@ -884,15 +1421,39 @@ func (b *BlockBetween) String() string {
 	return fmt.Sprintf("BlockBetween(%s, %s)", b.first.String(), b.second.String())
 }
 
-// Compound represents a set of possible lines that are the union of the given sets.
+// ============================================================================
+// Compound
+// ============================================================================
+
+// Compound represents a union of multiple sets of possible lines.
 type Compound struct {
 	possibilities []PossibleLines
+	numLetters    int
+	maxPoss       int64
+	prefPoss      int64
+	minBlocks     int
+}
 
-	filterAnyMemo     [1]filterAnyMemoEntry
-	filterAnyMemoNext uint8
-
-	filterMemo     [1]filterMemoEntry
-	filterMemoNext uint8
+func newCompound(possibilities []PossibleLines, numLetters int) *Compound {
+	var maxP, prefP int64
+	minB := math.MaxInt
+	for _, p := range possibilities {
+		maxP = satAdd(maxP, p.MaxPossibilities())
+		prefP = satAdd(prefP, p.PrefPossibilities())
+		if mb := p.MinBlocks(); mb < minB {
+			minB = mb
+		}
+	}
+	if minB == math.MaxInt {
+		minB = 0
+	}
+	return &Compound{
+		possibilities: possibilities,
+		numLetters:    numLetters,
+		maxPoss:       maxP,
+		prefPoss:      prefP,
+		minBlocks:     minB,
+	}
 }
 
 func MakeCompound(possibilities []PossibleLines, numLetters int) PossibleLines {
@@ -902,17 +1463,18 @@ func MakeCompound(possibilities []PossibleLines, numLetters int) PossibleLines {
 	if len(possibilities) == 1 {
 		return possibilities[0]
 	}
-	// If any of possibilities is impossible OR compound, then we want to flatten into a shorter list:
-	if slices.ContainsFunc(possibilities, func(p PossibleLines) bool {
+	needsFlatten := false
+	for _, p := range possibilities {
 		if isImpossible(p) {
-			return true
+			needsFlatten = true
+			break
 		}
 		if _, ok := p.(*Compound); ok {
-			return true
+			needsFlatten = true
+			break
 		}
-		return false
-	}) {
-		// Precompute the length so we can allocate in one go.
+	}
+	if needsFlatten {
 		length := 0
 		for _, p := range possibilities {
 			if isImpossible(p) {
@@ -924,42 +1486,71 @@ func MakeCompound(possibilities []PossibleLines, numLetters int) PossibleLines {
 				length++
 			}
 		}
-
-		filtered := make([]PossibleLines, 0, length)
+		if length == 0 {
+			return MakeImpossible(numLetters)
+		}
+		flat := make([]PossibleLines, 0, length)
 		for _, p := range possibilities {
 			if isImpossible(p) {
 				continue
 			}
 			if c, ok := p.(*Compound); ok {
-				filtered = append(filtered, c.possibilities...)
+				flat = append(flat, c.possibilities...)
 			} else {
-				filtered = append(filtered, p) // This is the only case where we're not a compound.
+				flat = append(flat, p)
 			}
 		}
-		return MakeCompound(filtered, numLetters)
+		if len(flat) == 1 {
+			return flat[0]
+		}
+		return newCompound(flat, numLetters)
 	}
-
-	return &Compound{possibilities: possibilities}
+	return newCompound(possibilities, numLetters)
 }
 
-func (c *Compound) NumLetters() int {
-	return c.possibilities[0].NumLetters()
-}
+func (c *Compound) NumLetters() int          { return c.numLetters }
+func (c *Compound) MaxPossibilities() int64  { return c.maxPoss }
+func (c *Compound) PrefPossibilities() int64 { return c.prefPoss }
+func (c *Compound) MinBlocks() int           { return c.minBlocks }
 
-func (c *Compound) MaxPossibilities() int64 {
-	sum := int64(0)
-	for _, p := range c.possibilities {
-		sum += p.MaxPossibilities()
+func (c *Compound) FilterMaxBlocks(maxBlocks int) PossibleLines {
+	if maxBlocks < c.minBlocks {
+		return MakeImpossible(c.numLetters)
 	}
-	return sum
+	var filtered []PossibleLines
+	changed := false
+	for i, p := range c.possibilities {
+		f := p.FilterMaxBlocks(maxBlocks)
+		if !changed {
+			if f == p {
+				continue
+			}
+			changed = true
+			filtered = make([]PossibleLines, i, len(c.possibilities))
+			copy(filtered, c.possibilities[:i])
+		}
+		if !isImpossible(f) {
+			filtered = append(filtered, f)
+		}
+	}
+	if !changed {
+		return c
+	}
+	return MakeCompound(filtered, c.numLetters)
 }
 
 func (c *Compound) CharsAt(accumulate *CharSet, index int) {
 	for _, p := range c.possibilities {
-		p.CharsAt(accumulate, index)
 		if accumulate.IsFull() {
 			return
 		}
+		p.CharsAt(accumulate, index)
+	}
+}
+
+func (c *Compound) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
+	for _, p := range c.possibilities {
+		p.CharCountsAt(counts, prefCounts, index)
 	}
 }
 
@@ -980,156 +1571,79 @@ func (c *Compound) FilterAny(constraint *CharSet, index int) PossibleLines {
 	if constraint.IsFull() {
 		return c
 	}
-
-	for _, memo := range c.filterAnyMemo {
-		if memo.result != nil && memo.index == index && memo.constraintBits == constraint.bits {
-			return memo.result
-		}
-	}
-
 	var filtered []PossibleLines
-	anyChangeInSubParts := false
-	for ip, p := range c.possibilities {
+	changed := false
+	for i, p := range c.possibilities {
 		f := p.FilterAny(constraint, index)
-		if !anyChangeInSubParts && p != f {
-			// This is the first change, so we're gonna start building 'filtered' instead.
-			anyChangeInSubParts = true
-			filtered = make([]PossibleLines, ip, len(c.possibilities))
-			copy(filtered, c.possibilities[:ip])
+		if !changed {
+			if f == p {
+				continue
+			}
+			changed = true
+			filtered = make([]PossibleLines, i, len(c.possibilities))
+			copy(filtered, c.possibilities[:i])
 		}
-
-		if isImpossible(f) {
-			continue
-		}
-
-		if !anyChangeInSubParts {
-			continue
-		}
-
-		if c, ok := f.(*Compound); ok {
-			filtered = append(filtered, c.possibilities...)
-		} else {
+		if !isImpossible(f) {
 			filtered = append(filtered, f)
 		}
 	}
-	if !anyChangeInSubParts {
-		c.storeFilterAnyMemo(constraint.bits, index, c)
+	if !changed {
 		return c
 	}
-
-	var result PossibleLines
-	if len(filtered) == 0 {
-		result = MakeImpossible(c.NumLetters())
-		c.storeFilterAnyMemo(constraint.bits, index, result)
-		return result
-	}
-	if len(filtered) == 1 {
-		result = filtered[0]
-		c.storeFilterAnyMemo(constraint.bits, index, result)
-		return result
-	}
-	result = MakeCompound(filtered, c.NumLetters())
-	c.storeFilterAnyMemo(constraint.bits, index, result)
-	return result
-}
-
-func (c *Compound) storeFilterAnyMemo(constraintBits uint32, index int, result PossibleLines) {
-	memoIdx := c.filterAnyMemoNext % uint8(len(c.filterAnyMemo))
-	c.filterAnyMemo[memoIdx] = filterAnyMemoEntry{
-		constraintBits: constraintBits,
-		index:          index,
-		result:         result,
-	}
-	c.filterAnyMemoNext++
+	return MakeCompound(filtered, c.numLetters)
 }
 
 func (c *Compound) Filter(constraint rune, index int) PossibleLines {
-	for _, memo := range c.filterMemo {
-		if memo.result != nil && memo.index == index && memo.constraint == constraint {
-			return memo.result
-		}
-	}
-
 	var filtered []PossibleLines
-	anyChangeInSubParts := false
-
-	for ip, p := range c.possibilities {
+	changed := false
+	for i, p := range c.possibilities {
 		f := p.Filter(constraint, index)
-		if !anyChangeInSubParts && p != f {
-			// This is the first change, so we're gonna start building 'filtered' instead.
-			anyChangeInSubParts = true
-			filtered = make([]PossibleLines, ip, len(c.possibilities))
-			copy(filtered, c.possibilities[:ip])
+		if !changed {
+			if f == p {
+				continue
+			}
+			changed = true
+			filtered = make([]PossibleLines, i, len(c.possibilities))
+			copy(filtered, c.possibilities[:i])
 		}
-
-		if isImpossible(f) {
-			continue
-		}
-
-		if anyChangeInSubParts {
+		if !isImpossible(f) {
 			filtered = append(filtered, f)
 		}
 	}
-
-	if !anyChangeInSubParts {
-		c.storeFilterMemo(constraint, index, c)
+	if !changed {
 		return c
 	}
-
-	result := MakeCompound(filtered, c.NumLetters())
-	c.storeFilterMemo(constraint, index, result)
-	return result
-}
-
-func (c *Compound) storeFilterMemo(constraint rune, index int, result PossibleLines) {
-	memoIdx := c.filterMemoNext % uint8(len(c.filterMemo))
-	c.filterMemo[memoIdx] = filterMemoEntry{
-		constraint: constraint,
-		index:      index,
-		result:     result,
-	}
-	c.filterMemoNext++
-}
-
-func isImpossible(p PossibleLines) bool {
-	_, isImpossible := p.(*Impossible)
-	return isImpossible
+	return MakeCompound(filtered, c.numLetters)
 }
 
 func (c *Compound) RemoveWordOptions(words []string) PossibleLines {
-	anyChanged := false
-	var maybeFiltered []PossibleLines
+	var filtered []PossibleLines
+	changed := false
 	for i, p := range c.possibilities {
 		f := p.RemoveWordOptions(words)
-		if f == p && !anyChanged {
-			// No filtering has occurred before and still no filtering is needed.
-			continue
-		}
-
-		if f != p && !anyChanged {
-			// We are the first to change.
-			anyChanged = true
-			if i > 0 {
-				maybeFiltered = c.possibilities[:i]
+		if !changed {
+			if f == p {
+				continue
 			}
+			changed = true
+			// Allocate a fresh slice so we never overwrite c.possibilities' backing array.
+			filtered = make([]PossibleLines, i, len(c.possibilities))
+			copy(filtered, c.possibilities[:i])
 		}
-
 		if !isImpossible(f) {
-			maybeFiltered = append(maybeFiltered, f)
+			filtered = append(filtered, f)
 		}
 	}
-
-	if !anyChanged {
+	if !changed {
 		return c
 	}
-
-	return MakeCompound(maybeFiltered, c.NumLetters())
+	return MakeCompound(filtered, c.numLetters)
 }
 
 func (c *Compound) FirstOrNull() *ConcreteLine {
 	for _, p := range c.possibilities {
-		if f := p.FirstOrNull(); f != nil {
-			return f
+		if first := p.FirstOrNull(); first != nil {
+			return first
 		}
 	}
 	return nil
@@ -1138,8 +1652,8 @@ func (c *Compound) FirstOrNull() *ConcreteLine {
 func (c *Compound) Iterate() iter.Seq[ConcreteLine] {
 	return func(yield func(ConcreteLine) bool) {
 		for _, p := range c.possibilities {
-			for line := range p.Iterate() {
-				if !yield(line) {
+			for l := range p.Iterate() {
+				if !yield(l) {
 					return
 				}
 			}
@@ -1149,41 +1663,39 @@ func (c *Compound) Iterate() iter.Seq[ConcreteLine] {
 
 func (c *Compound) MakeChoice() ChoiceStep {
 	if len(c.possibilities) <= 1 {
-		panic("BUG: Whenever this was created, it should have already been reduced to returning c.possibilities[1] alone")
+		panic("Cannot call MakeChoice on entity with 1 or less options")
 	}
-	if c.MaxPossibilities() <= 1 {
-		panic("Cannot make a choice if MaxPossibilities <= 1")
-	}
-	// Weighted split: partition by MaxPossibilities sum to balance the two sides.
-	total := int64(0)
-	for _, p := range c.possibilities {
-		total += p.MaxPossibilities()
-	}
-	half := total / 2
-	acc := int64(0)
+
+	target := c.maxPoss / 2
+	var acc int64
 	splitIdx := 1
 	for i, p := range c.possibilities {
-		acc += p.MaxPossibilities()
-		// ensure non-empty left side
-		if acc >= half && i+1 < len(c.possibilities) {
+		acc = satAdd(acc, p.MaxPossibilities())
+		if acc >= target && i+1 < len(c.possibilities) {
 			splitIdx = i + 1
 			break
 		}
 	}
 
-	choice, remaining := c.possibilities[:splitIdx], c.possibilities[splitIdx:]
-
 	return ChoiceStep{
-		Choice:    MakeCompound(choice, c.NumLetters()),
-		Remaining: MakeCompound(remaining, c.NumLetters()),
+		Choice:    MakeCompound(c.possibilities[:splitIdx], c.numLetters),
+		Remaining: MakeCompound(c.possibilities[splitIdx:], c.numLetters),
 	}
 }
 
 func (c *Compound) String() string {
-	return fmt.Sprintf("Compound(%v and %d others)", c.possibilities[0], len(c.possibilities)-1)
+	var parts []string
+	for _, p := range c.possibilities {
+		parts = append(parts, p.String())
+	}
+	return fmt.Sprintf("Compound(%s)", strings.Join(parts, ", "))
 }
 
-// Definite represents a single possible line.
+// ============================================================================
+// Definite
+// ============================================================================
+
+// Definite represents a single concrete line.
 type Definite struct {
 	line ConcreteLine
 }
@@ -1192,16 +1704,35 @@ func MakeDefinite(line ConcreteLine) *Definite {
 	return &Definite{line: line}
 }
 
-func (d *Definite) NumLetters() int {
-	return len(d.line.Line)
+func (d *Definite) NumLetters() int          { return len(d.line.Line) }
+func (d *Definite) MaxPossibilities() int64  { return 1 }
+func (d *Definite) PrefPossibilities() int64 { return 1 }
+
+func (d *Definite) MinBlocks() int {
+	cnt := 0
+	for _, r := range d.line.Line {
+		if r == kBlocked {
+			cnt++
+		}
+	}
+	return cnt
 }
 
-func (d *Definite) MaxPossibilities() int64 {
-	return 1
+func (d *Definite) FilterMaxBlocks(maxBlocks int) PossibleLines {
+	if d.MinBlocks() > maxBlocks {
+		return MakeImpossible(len(d.line.Line))
+	}
+	return d
 }
 
 func (d *Definite) CharsAt(accumulate *CharSet, index int) {
-	accumulate.Add(rune(d.line.Line[index]))
+	accumulate.addUnchecked(d.line.Line[index])
+}
+
+func (d *Definite) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
+	b := int(d.line.Line[index] - minChar)
+	counts[b] = satAdd(counts[b], 1)
+	prefCounts[b] = satAdd(prefCounts[b], 1)
 }
 
 func (d *Definite) DefinitelyBlockedAt(index int) bool {
@@ -1213,31 +1744,24 @@ func (d *Definite) DefiniteWords() []string {
 }
 
 func (d *Definite) FilterAny(constraint *CharSet, index int) PossibleLines {
-	if constraint.IsFull() {
+	if constraint.IsFull() || constraint.Contains(d.line.Line[index]) {
 		return d
 	}
-
-	if constraint.Contains(rune(d.line.Line[index])) {
-		return d
-	}
-	return MakeImpossible(d.NumLetters())
+	return MakeImpossible(len(d.line.Line))
 }
 
 func (d *Definite) Filter(constraint rune, index int) PossibleLines {
-	if constraint == rune(d.line.Line[index]) {
+	if d.line.Line[index] == constraint {
 		return d
 	}
-	return MakeImpossible(d.NumLetters())
+	return MakeImpossible(len(d.line.Line))
 }
 
 func (d *Definite) RemoveWordOptions(words []string) PossibleLines {
-	if slices.ContainsFunc(words, func(word string) bool {
-		if len(word) != d.NumLetters() {
-			return false
+	for _, w := range words {
+		if slices.Contains(d.line.Words, w) {
+			return MakeImpossible(len(d.line.Line))
 		}
-		return slices.Contains(d.line.Words, word)
-	}) {
-		return MakeImpossible(d.NumLetters())
 	}
 	return d
 }
@@ -1253,21 +1777,9 @@ func (d *Definite) FirstOrNull() *ConcreteLine {
 }
 
 func (d *Definite) MakeChoice() ChoiceStep {
-	panic("Cannot make a choice on a definite line")
+	panic("Cannot call MakeChoice on Definite")
 }
 
 func (d *Definite) String() string {
-	return fmt.Sprintf("Definite(%s)", string(d.line.Line))
-}
-
-type filterAnyMemoEntry struct {
-	constraintBits uint32
-	index          int
-	result         PossibleLines
-}
-
-type filterMemoEntry struct {
-	constraint rune
-	index      int
-	result     PossibleLines
+	return fmt.Sprintf("Definite(%s)", d.line.String())
 }
