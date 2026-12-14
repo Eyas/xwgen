@@ -61,6 +61,21 @@ func TestPossibleGrids_5x5(t *testing.T) {
 	}
 }
 
+func TestPossibleGrids_RejectsLineLengthAboveMax(t *testing.T) {
+	for _, n := range []int{MaxLineLength + 1, 200} {
+		gen := CreateGenerator(n, []string{"cat", "dog", "care", "bare"}, nil, nil, rand.New(rand.NewPCG(1, 2)), GeneratorParams{
+			MinWordLength: 3,
+		})
+		count := 0
+		for range gen.PossibleGrids(t.Context()) {
+			count++
+		}
+		if count != 0 {
+			t.Errorf("N=%d: expected 0 grids for lineLength > %d, got %d", n, MaxLineLength, count)
+		}
+	}
+}
+
 func assertValidGrid(t *testing.T, g Grid, dict map[string]bool, minLen, maxLen int) {
 	t.Helper()
 	n := g.Width()

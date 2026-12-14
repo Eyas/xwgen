@@ -13,6 +13,9 @@ import (
 )
 
 const (
+	// MaxLineLength is the maximum supported grid/line dimension, bounded by the
+	// 64-bit line masks used in the CSP solver.
+	MaxLineLength    = internal.MaxLineLength
 	kBlockedRune     = '`'
 	maxBlockPercent  = 25
 	lubyRestartBase  = 48
@@ -93,7 +96,7 @@ func (g *Generator) allPossibleLines(ctx context.Context) (primitives.PossibleLi
 func (g *Generator) PossibleGrids(ctx context.Context) iter.Seq[Grid] {
 	return func(yield func(Grid) bool) {
 		n := g.LineLength
-		if n <= 0 {
+		if n <= 0 || n > MaxLineLength {
 			return
 		}
 		apl, err := g.allPossibleLines(ctx)

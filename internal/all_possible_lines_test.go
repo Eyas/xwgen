@@ -94,3 +94,18 @@ func TestAllPossibleLines_MinMaxWordLengthAndDedup(t *testing.T) {
 		t.Fatalf("MaxPossibilities() = %d, want 5", pl.MaxPossibilities())
 	}
 }
+
+func TestAllPossibleLines_RejectsLineLengthAboveMax(t *testing.T) {
+	for _, n := range []int{MaxLineLength + 1, 200} {
+		pl, err := AllPossibleLines(context.Background(), AllPossibleLinesParams{
+			LineLength:     n,
+			PreferredWords: []string{"cat", "dog"},
+		})
+		if err == nil {
+			t.Errorf("N=%d: expected error for lineLength > %d, got nil", n, MaxLineLength)
+		}
+		if pl.MaxPossibilities() != 0 {
+			t.Errorf("N=%d: expected 0 possibilities, got %d", n, pl.MaxPossibilities())
+		}
+	}
+}
