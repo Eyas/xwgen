@@ -2,10 +2,15 @@ package internal
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 
 	"github.com/Eyas/xwgen/pkg/primitives"
 )
+
+// MaxLineLength is the maximum supported grid/line dimension, bounded by the
+// 64-bit line masks used in the CSP solver.
+const MaxLineLength = 64
 
 type AllPossibleLinesParams struct {
 	PreferredWords []string
@@ -66,6 +71,9 @@ func asParams(p AllPossibleLinesParams) params {
 // duplication (e.g. 43,771 derivations -> 797 unique patterns at N=15).
 func AllPossibleLines(ctx context.Context, p AllPossibleLinesParams) (primitives.PossibleLines, error) {
 	pp := asParams(p)
+	if pp.lineLength > MaxLineLength {
+		return primitives.MakeImpossible(0), fmt.Errorf("lineLength %d exceeds maximum %d", pp.lineLength, MaxLineLength)
+	}
 	if pp.lineLength <= 0 || pp.minWordLength <= 0 || pp.minWordLength > pp.maxWordLength {
 		return primitives.MakeImpossible(max(pp.lineLength, 0)), ctx.Err()
 	}
