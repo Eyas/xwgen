@@ -1,8 +1,12 @@
 package primitives
 
 import (
+	"bufio"
+	"math/bits"
+	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -1737,4 +1741,403 @@ func collectLines(pl PossibleLines) []string {
 		lines = append(lines, string(item.Line))
 	}
 	return lines
+}
+
+func collectConcreteLines(pl PossibleLines) []ConcreteLine {
+	if pl == nil || isActuallyImpossible(pl) {
+		return nil
+	}
+	var lines []ConcreteLine
+	for item := range pl.Iterate() {
+		lines = append(lines, item)
+	}
+	return lines
+}
+
+func makeCS(chars string) CharSet {
+	cs := DefaultCharSet()
+	for _, r := range chars {
+		if err := cs.Add(r); err != nil {
+			panic(err)
+		}
+	}
+	return *cs
+}
+
+func sequentialFilterCells(pl PossibleLines, cells []CharSet, mask uint64) PossibleLines {
+	cur := pl
+	for m := mask; m != 0; m &= m - 1 {
+		pos := bits.TrailingZeros64(m)
+		cell := cells[pos]
+		if ch, ok := cell.SingleRune(); ok {
+			cur = cur.Filter(ch, pos)
+		} else {
+			cur = cur.FilterAny(&cell, pos)
+		}
+	}
+	return cur
+}
+
+func assertFilterCellsEquivalent(t *testing.T, label string, pl PossibleLines, cells []CharSet, mask uint64) PossibleLines {
+	t.Helper()
+	got := pl.FilterCells(cells, mask)
+	want := sequentialFilterCells(pl, cells, mask)
+
+	if got.NumLetters() != want.NumLetters() {
+		t.Errorf("%s: NumLetters got %d, want %d", label, got.NumLetters(), want.NumLetters())
+	}
+	if isActuallyImpossible(got) != isActuallyImpossible(want) {
+		t.Errorf("%s: Impossible mismatch: got %T, want %T", label, got, want)
+	}
+	if got.MaxPossibilities() != want.MaxPossibilities() {
+		t.Errorf("%s: MaxPossibilities got %d, want %d", label, got.MaxPossibilities(), want.MaxPossibilities())
+	}
+	if got.PrefPossibilities() != want.PrefPossibilities() {
+		t.Errorf("%s: PrefPossibilities got %d, want %d", label, got.PrefPossibilities(), want.PrefPossibilities())
+	}
+	if got.MinBlocks() != want.MinBlocks() {
+		t.Errorf("%s: MinBlocks got %d, want %d", label, got.MinBlocks(), want.MinBlocks())
+	}
+	gotLines := collectConcreteLines(got)
+	wantLines := collectConcreteLines(want)
+	if diff := cmp.Diff(wantLines, gotLines); diff != "" {
+		t.Errorf("%s: ConcreteLine sequence mismatch (-want +got):\n%s", label, diff)
+	}
+	return got
+}
+
+func loadTestdataWordsByLen(t *testing.T, wordLen int) []string {
+	t.Helper()
+	f, err := os.Open("../../testdata/words.txt")
+	if err != nil {
+		t.Fatalf("failed to open testdata/words.txt: %v", err)
+	}
+	defer f.Close()
+	var res []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		w := strings.ToLower(strings.TrimSpace(sc.Text()))
+		if len(w) == wordLen && isASCIILowerWord(w) {
+			res = append(res, w)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("failed to scan testdata/words.txt: %v", err)
+	}
+	return res
+}
+
+func TestFilterCells_AllConcreteTypesEquivalence(t *testing.T) {
+	sparseWords := MakeWordsFromPreferredAndObscure(
+		[]string{"cat", "car", "cap", "bat"},
+		[]string{"cot", "cop", "bar", "dog"},
+		3,
+	)
+	mediumPref := []string{
+		"able", "ache", "acid", "acme", "acre", "aged", "aide", "ajar", "akin", "alas",
+		"ally", "also", "alto", "amid", "ammo", "anew", "ante", "anti", "apex", "arch",
+	}
+	mediumObsc := []string{
+		"area", "aria", "army", "arts", "ashy", "atom", "atop", "aunt", "aura", "auto",
+	}
+	mediumWords := MakeWordsFromPreferredAndObscure(mediumPref, mediumObsc, 4)
+
+	defPref := makeDefinite(ConcreteLine{Line: []rune("`cat`"), Words: []string{"cat"}}, true)
+	defObsc := makeDefinite(ConcreteLine{Line: []rune("`cot`"), Words: []string{"cot"}}, false)
+
+	bb := MakeBlockBefore(sparseWords)             // len 4: ` + 3
+	ba := MakeBlockAfter(sparseWords)              // len 4: 3 + `
+	tb := MakeTrailingBlocks(sparseWords, 2)       // len 5: 3 + ``
+	btwn := MakeBlockBetween(sparseWords, bb)      // len 8: 3 + ` + ` + 3
+	btwnSimple := MakeBlockBetween(sparseWords, sparseWords) // len 7: 3 + ` + 3
+	compound := MakeCompound([]PossibleLines{
+		MakeTrailingBlocks(mediumWords, 1), // len 5: 4 + `
+		MakeBlockBefore(mediumWords),       // len 5: ` + 4
+		tb,                                 // len 5: 3 + ``
+		MakeBlockBefore(MakeBlockAfter(sparseWords)), // len 5: ` + 3 + `
+		defPref,
+		defObsc,
+	}, 5)
+
+	allTypes := []struct {
+		name string
+		pl   PossibleLines
+	}{
+		{"Impossible", MakeImpossible(4)},
+		{"DefinitePref", defPref},
+		{"DefiniteObsc", defObsc},
+		{"WordsSparse", sparseWords},
+		{"WordsMedium", mediumWords},
+		{"BlockBefore", bb},
+		{"BlockAfter", ba},
+		{"TrailingBlocks", tb},
+		{"BlockBetweenSimple", btwnSimple},
+		{"BlockBetweenNested", btwn},
+		{"Compound", compound},
+	}
+
+	full := FullCharSet()
+	empty := CharSet{}
+	blockOnly := makeCS("`")
+	lettersOnly := CharSetFromBits(allLettersBits)
+	// >13 letters allowed (exercises delta-ANDNOT path)
+	manyLetters := makeCS("abcdefghijklmno")
+	// <=13 letters allowed (exercises keep-OR path)
+	fewLetters := makeCS("acotpr")
+	singleA := makeCS("a")
+	singleC := makeCS("c")
+	singleT := makeCS("t")
+	blockOrA := makeCS("`a")
+
+	cellSets := [][]CharSet{
+		{full, full, full, full, full, full, full, full},
+		{singleC, fewLetters, singleT, blockOnly, blockOnly, singleC, singleA, singleT},
+		{blockOrA, singleC, singleA, singleT, blockOrA, fewLetters, manyLetters, fewLetters},
+		{manyLetters, fewLetters, manyLetters, fewLetters, manyLetters, fewLetters, manyLetters, fewLetters},
+		{lettersOnly, lettersOnly, lettersOnly, lettersOnly, lettersOnly, lettersOnly, lettersOnly, lettersOnly},
+		{blockOnly, blockOnly, blockOnly, blockOnly, blockOnly, blockOnly, blockOnly, blockOnly},
+		{singleA, empty, full, full, full, full, full, full},
+		{blockOrA, manyLetters, singleA, blockOrA, blockOnly, singleC, fewLetters, singleR()},
+	}
+
+	for _, tc := range allTypes {
+		t.Run(tc.name, func(t *testing.T) {
+			n := tc.pl.NumLetters()
+			fullMask := (uint64(1) << uint(n)) - 1
+
+			// Empty mask must return receiver unchanged.
+			if got := tc.pl.FilterCells(cellSets[0][:n], 0); got != tc.pl {
+				t.Errorf("empty mask did not return receiver unchanged: got %T, want %T", got, tc.pl)
+			}
+
+			// Full CharSet at all positions must return receiver unchanged.
+			if got := tc.pl.FilterCells(cellSets[0][:n], fullMask); got != tc.pl {
+				t.Errorf("full CharSet full mask did not return receiver unchanged")
+			}
+
+			// Single-bit masks.
+			for pos := range n {
+				bit := uint64(1) << uint(pos)
+				for ci, cs := range cellSets {
+					assertFilterCellsEquivalent(t, "single", tc.pl, cs[:n], bit)
+					_ = ci
+				}
+			}
+
+			// Multi-bit and full masks.
+			masks := []uint64{
+				fullMask,
+				fullMask & 0x55, // even positions
+				fullMask & 0xaa, // odd positions
+				fullMask & 0x3,  // first two
+				fullMask &^ 0x1, // all but first
+			}
+			for _, mask := range masks {
+				if mask == 0 {
+					continue
+				}
+				for _, cs := range cellSets {
+					assertFilterCellsEquivalent(t, "multi", tc.pl, cs[:n], mask)
+				}
+			}
+		})
+	}
+}
+
+func singleR() CharSet {
+	return makeCS("r")
+}
+
+func TestFilterCells_LargeWordBucketsFromTestdata(t *testing.T) {
+	for _, wordLen := range []int{3, 5} {
+		allWords := loadTestdataWordsByLen(t, wordLen)
+		if len(allWords) <= 256 {
+			t.Fatalf("expected >256 %d-letter words in testdata/words.txt, got %d", wordLen, len(allWords))
+		}
+		prefCount := len(allWords) / 3
+		w := MakeWordsFromPreferredAndObscure(allWords[:prefCount], allWords[prefCount:], wordLen)
+		bb := MakeBlockBefore(w)
+		tb := MakeTrailingBlocks(w, 2)
+
+		t.Run("Words_"+string(rune('0'+wordLen)), func(t *testing.T) {
+			cells := make([]CharSet, wordLen)
+			for i := range wordLen {
+				cells[i] = FullCharSet()
+			}
+			// Mix of single-rune, few-letter (<=13), and many-letter (>13) constraints.
+			cells[0] = makeCS("stca")
+			cells[1] = makeCS("aeiou")
+			cells[2] = makeCS("abcdefghijklmno")
+			cells[wordLen-1] = makeCS("e")
+
+			fullMask := (uint64(1) << uint(wordLen)) - 1
+			filtered := assertFilterCellsEquivalent(t, "dense-multi", w, cells, fullMask)
+
+			// Filter further to trigger the sparse (<=16 words) fast path on a >256-word bucket!
+			cells2 := make([]CharSet, wordLen)
+			for i := range wordLen {
+				cells2[i] = FullCharSet()
+			}
+			cells2[0] = makeCS("s")
+			cells2[1] = makeCS("a")
+			sparse := assertFilterCellsEquivalent(t, "to-sparse", filtered, cells2, uint64(3))
+
+			// Now filter the sparse result with multi-cell constraints (unchanged, narrowed, definite, impossible).
+			assertFilterCellsEquivalent(t, "sparse-unchanged", sparse, cells2, uint64(3))
+			cells3 := make([]CharSet, wordLen)
+			for i := range wordLen {
+				cells3[i] = FullCharSet()
+			}
+			cells3[2] = makeCS("lmnrst")
+			cells3[wordLen-1] = makeCS("es")
+			assertFilterCellsEquivalent(t, "sparse-narrow", sparse, cells3, (uint64(1)<<2)|(uint64(1)<<uint(wordLen-1)))
+
+			// Conflicting block-only cell -> Impossible immediately.
+			cellsBlock := slices.Clone(cells)
+			cellsBlock[1] = makeCS("`")
+			gotImp := assertFilterCellsEquivalent(t, "block-conflict", w, cellsBlock, fullMask)
+			if !isActuallyImpossible(gotImp) {
+				t.Errorf("expected Impossible for block-only cell on Words, got %T", gotImp)
+			}
+		})
+
+		t.Run("Wrappers_"+string(rune('0'+wordLen)), func(t *testing.T) {
+			// BlockBefore
+			bbCells := make([]CharSet, bb.NumLetters())
+			bbCells[0] = makeCS("`a")
+			for i := 1; i < len(bbCells); i++ {
+				bbCells[i] = makeCS("aeiourstln")
+			}
+			bbMask := (uint64(1) << uint(bb.NumLetters())) - 1
+			assertFilterCellsEquivalent(t, "bb-valid", bb, bbCells, bbMask)
+			bbCells[0] = makeCS("a") // lacks blockBit
+			gotImp := assertFilterCellsEquivalent(t, "bb-conflict", bb, bbCells, bbMask)
+			if !isActuallyImpossible(gotImp) {
+				t.Errorf("expected Impossible for BlockBefore without blockBit")
+			}
+
+			// TrailingBlocks
+			tbCells := make([]CharSet, tb.NumLetters())
+			for i := range wordLen {
+				tbCells[i] = makeCS("aeiourstln")
+			}
+			tbCells[wordLen] = makeCS("`")
+			tbCells[wordLen+1] = makeCS("`z")
+			tbMask := (uint64(1) << uint(tb.NumLetters())) - 1
+			assertFilterCellsEquivalent(t, "tb-valid", tb, tbCells, tbMask)
+			tbCells[wordLen+1] = makeCS("z") // second trailing block lacks blockBit
+			gotImp = assertFilterCellsEquivalent(t, "tb-conflict", tb, tbCells, tbMask)
+			if !isActuallyImpossible(gotImp) {
+				t.Errorf("expected Impossible for TrailingBlocks without blockBit")
+			}
+		})
+	}
+}
+
+func TestWords_FilterAnySparsePath(t *testing.T) {
+	allWords := loadTestdataWordsByLen(t, 5)
+	if len(allWords) <= 256 {
+		t.Fatalf("expected >256 5-letter words, got %d", len(allWords))
+	}
+	w := MakeWordsFromPreferredAndObscure(allWords[:len(allWords)/2], allWords[len(allWords)/2:], 5)
+
+	// Narrow to a sparse Words node (<=16 words) that spans high chunks (lastNZ >= 4).
+	narrow := w.Filter('s', 0).Filter('t', 1).Filter('a', 2)
+	ws, ok := narrow.(*Words)
+	if !ok || ws.count > sparseWordsThreshold {
+		t.Fatalf("expected sparse *Words (<= %d), got %T count=%d", sparseWordsThreshold, narrow, narrow.MaxPossibilities())
+	}
+
+	// Verify FilterAny on sparse *Words matches FilterCells on a single bit across various constraints.
+	constraints := []CharSet{
+		makeCS("ae"),
+		makeCS("rstln"),
+		makeCS("abcdefghijklmno"),
+		makeCS("xyz"),
+		makeCS("`"),
+		FullCharSet(),
+	}
+	for _, cs := range constraints {
+		c := cs
+		got := ws.FilterAny(&c, 4)
+		cells := make([]CharSet, 5)
+		cells[4] = c
+		want := ws.FilterCells(cells, uint64(1)<<4)
+		if got.MaxPossibilities() != want.MaxPossibilities() || got.PrefPossibilities() != want.PrefPossibilities() {
+			t.Errorf("FilterAny sparse mismatch for %v: got (%d, pref=%d), want (%d, pref=%d)",
+				&c, got.MaxPossibilities(), got.PrefPossibilities(), want.MaxPossibilities(), want.PrefPossibilities())
+		}
+		if diff := cmp.Diff(collectConcreteLines(want), collectConcreteLines(got)); diff != "" {
+			t.Errorf("FilterAny sparse lines mismatch (-want +got):\n%s", diff)
+		}
+	}
+}
+
+func TestFilterCells_SinglePassAllocationRegression(t *testing.T) {
+	allWords := loadTestdataWordsByLen(t, 5)
+	// Inline bucket (<=256 words) wrapped in BlockBefore(TrailingBlocks(Words, 2)).
+	inlineWords := MakeWordsFromPreferredAndObscure(allWords[:100], allWords[100:200], 5)
+	wrappedInline := MakeBlockBefore(MakeTrailingBlocks(inlineWords, 2)) // len 8: ` + 5 + ``
+
+	cells := []CharSet{
+		makeCS("`a"),
+		makeCS("stcrp"),
+		makeCS("aeiour"),
+		makeCS("abcdefghijklmno"),
+		makeCS("aeiourstln"),
+		FullCharSet(),
+		makeCS("`"),
+		makeCS("`b"),
+	}
+	// 4 constrained word positions + 3 block positions = 7 masked cells in one pass.
+	mask := uint64(0b11011111)
+
+	// Sanity check equivalence first.
+	assertFilterCellsEquivalent(t, "alloc-inline", wrappedInline, cells, mask)
+
+	singlePassAllocs := testing.AllocsPerRun(100, func() {
+		res := wrappedInline.FilterCells(cells, mask)
+		if res.MaxPossibilities() == 0 {
+			t.Fatal("unexpected empty result")
+		}
+	})
+	sequentialAllocs := testing.AllocsPerRun(100, func() {
+		res := sequentialFilterCells(wrappedInline, cells, mask)
+		if res.MaxPossibilities() == 0 {
+			t.Fatal("unexpected empty result")
+		}
+	})
+
+	// Expect at most 1 Words + 1 TrailingBlocks + 1 BlockBefore = 3 allocations in single-pass.
+	if singlePassAllocs > 3 {
+		t.Errorf("expected <= 3 allocs for single-pass FilterCells on inline BlockBefore(TrailingBlocks(Words)), got %.1f", singlePassAllocs)
+	}
+	if singlePassAllocs >= sequentialAllocs {
+		t.Errorf("expected single-pass FilterCells allocs (%.1f) < sequential allocs (%.1f)", singlePassAllocs, sequentialAllocs)
+	}
+
+	// Large bucket (>256 words) where Words also allocates a bitset slice (at most 1 Words + 1 slice + 2 wrappers = 4 allocs).
+	largeWords := MakeWordsFromPreferredAndObscure(allWords[:300], allWords[300:], 5)
+	wrappedLarge := MakeBlockBefore(MakeTrailingBlocks(largeWords, 2))
+	assertFilterCellsEquivalent(t, "alloc-large", wrappedLarge, cells, mask)
+
+	largeSingleAllocs := testing.AllocsPerRun(100, func() {
+		res := wrappedLarge.FilterCells(cells, mask)
+		if res.MaxPossibilities() == 0 {
+			t.Fatal("unexpected empty result")
+		}
+	})
+	largeSeqAllocs := testing.AllocsPerRun(100, func() {
+		res := sequentialFilterCells(wrappedLarge, cells, mask)
+		if res.MaxPossibilities() == 0 {
+			t.Fatal("unexpected empty result")
+		}
+	})
+
+	if largeSingleAllocs > 4 {
+		t.Errorf("expected <= 4 allocs for single-pass FilterCells on large BlockBefore(TrailingBlocks(Words)), got %.1f", largeSingleAllocs)
+	}
+	if largeSingleAllocs >= largeSeqAllocs {
+		t.Errorf("expected large single-pass allocs (%.1f) < sequential allocs (%.1f)", largeSingleAllocs, largeSeqAllocs)
+	}
 }

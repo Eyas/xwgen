@@ -216,10 +216,11 @@ type cspRunner struct {
 	conflictLimit    int64
 	hitRestartLimit  bool
 
-	rowCnt  [27]int64
-	rowPref [27]int64
-	colCnt  [27]int64
-	colPref [27]int64
+	rowCnt   [27]int64
+	rowPref  [27]int64
+	colCnt   [27]int64
+	colPref  [27]int64
+	colCells [64]primitives.CharSet
 }
 
 func luby(i int) int {
@@ -251,12 +252,15 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 	var filterAcrossMask, filterDownMask uint64
 	var needFilterAcrossBuf, needFilterDownBuf [64]uint64
 	var needFilterAcross, needFilterDown []uint64
+	var colCells []primitives.CharSet
 	if n <= len(needFilterAcrossBuf) {
 		needFilterAcross = needFilterAcrossBuf[:n]
 		needFilterDown = needFilterDownBuf[:n]
+		colCells = r.colCells[:n]
 	} else {
 		needFilterAcross = make([]uint64, n)
 		needFilterDown = make([]uint64, n)
+		colCells = make([]primitives.CharSet, n)
 	}
 
 	priorDefBlocks := 0
@@ -444,19 +448,28 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 			needFilterAcross[row] = 0
 
 			old := st.across[row]
-			cur := old
-			for cellMask != 0 {
+			var cur primitives.PossibleLines
+			if cellMask&(cellMask-1) == 0 {
 				col := bits.TrailingZeros64(cellMask)
-				cellMask &^= uint64(1) << uint(col)
 				cell := &st.cells[row*n+col]
 				if ch, single := cell.SingleRune(); single {
-					cur = cur.Filter(ch, col)
+					cur = old.Filter(ch, col)
 				} else {
-					cur = cur.FilterAny(cell, col)
+					cur = old.FilterAny(cell, col)
 				}
 				if cur.MaxPossibilities() == 0 {
 					r.rowW[row] += 1.0
 					r.colW[col] += 1.0
+					return false
+				}
+			} else {
+				cur = old.FilterCells(st.cells[row*n:(row+1)*n], cellMask)
+				if cur.MaxPossibilities() == 0 {
+					r.rowW[row] += 1.0
+					share := 1.0 / float64(bits.OnesCount64(cellMask))
+					for m := cellMask; m != 0; m &= m - 1 {
+						r.colW[bits.TrailingZeros64(m)] += share
+					}
 					return false
 				}
 			}
@@ -474,19 +487,32 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 			needFilterDown[col] = 0
 
 			old := st.down[col]
-			cur := old
-			for cellMask != 0 {
+			var cur primitives.PossibleLines
+			if cellMask&(cellMask-1) == 0 {
 				row := bits.TrailingZeros64(cellMask)
-				cellMask &^= uint64(1) << uint(row)
 				cell := &st.cells[row*n+col]
 				if ch, single := cell.SingleRune(); single {
-					cur = cur.Filter(ch, row)
+					cur = old.Filter(ch, row)
 				} else {
-					cur = cur.FilterAny(cell, row)
+					cur = old.FilterAny(cell, row)
 				}
 				if cur.MaxPossibilities() == 0 {
 					r.rowW[row] += 1.0
 					r.colW[col] += 1.0
+					return false
+				}
+			} else {
+				for m := cellMask; m != 0; m &= m - 1 {
+					row := bits.TrailingZeros64(m)
+					colCells[row] = st.cells[row*n+col]
+				}
+				cur = old.FilterCells(colCells, cellMask)
+				if cur.MaxPossibilities() == 0 {
+					r.colW[col] += 1.0
+					share := 1.0 / float64(bits.OnesCount64(cellMask))
+					for m := cellMask; m != 0; m &= m - 1 {
+						r.rowW[bits.TrailingZeros64(m)] += share
+					}
 					return false
 				}
 			}

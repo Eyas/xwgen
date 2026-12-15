@@ -67,6 +67,10 @@ type PossibleLines interface {
 	// character at the given index.
 	Filter(constraint rune, index int) PossibleLines
 
+	// FilterCells filters the set of possible lines in a single pass against all cell
+	// constraints whose corresponding bit is set in mask (bit i corresponds to cells[i]).
+	FilterCells(cells []CharSet, mask uint64) PossibleLines
+
 	// RemoveWordOptions strips the possible lines to no longer include a given set of words.
 	RemoveWordOptions(word []string) PossibleLines
 
@@ -142,6 +146,7 @@ func (i *Impossible) DefinitelyBlockedAt(index int) bool                     { r
 func (i *Impossible) DefiniteWords() []string                                { return nil }
 func (i *Impossible) FilterAny(constraint *CharSet, index int) PossibleLines { return i }
 func (i *Impossible) Filter(constraint rune, index int) PossibleLines        { return i }
+func (i *Impossible) FilterCells(cells []CharSet, mask uint64) PossibleLines { return i }
 func (i *Impossible) RemoveWordOptions(words []string) PossibleLines         { return i }
 func (i *Impossible) Iterate() iter.Seq[ConcreteLine]                        { return func(func(ConcreteLine) bool) {} }
 func (i *Impossible) FirstOrNull() *ConcreteLine                             { return nil }
@@ -540,6 +545,45 @@ func (w *Words) DefiniteWords() []string {
 	return nil
 }
 
+const sparseWordsThreshold = 16
+
+func buildWordsFromKept(b *wordBucket, kept []int) PossibleLines {
+	cnt := len(kept)
+	if cnt == 0 {
+		return MakeImpossible(b.wordLen)
+	}
+	if cnt == 1 {
+		wi := kept[0]
+		s := b.words[wi]
+		return makeDefinite(ConcreteLine{Line: []rune(s), Words: []string{s}}, wi < b.numPref)
+	}
+	firstNZ := kept[0] >> 6
+	lastNZ := kept[cnt-1] >> 6
+	nw := &Words{
+		bucket:  b,
+		count:   cnt,
+		firstNZ: firstNZ,
+		lastNZ:  lastNZ,
+	}
+	var dst []uint64
+	if lastNZ < len(nw.inline) {
+		dst = nw.inline[:lastNZ+1]
+	} else {
+		dst = make([]uint64, lastNZ+1)
+	}
+	prefCount := 0
+	numPref := b.numPref
+	for _, wi := range kept {
+		dst[wi>>6] |= uint64(1) << uint(wi&63)
+		if wi < numPref {
+			prefCount++
+		}
+	}
+	nw.bits = dst
+	nw.prefCount = prefCount
+	return nw
+}
+
 func (w *Words) FilterAny(constraint *CharSet, index int) PossibleLines {
 	letters := constraint.bits & allLettersBits
 	if letters == allLettersBits {
@@ -555,6 +599,36 @@ func (w *Words) FilterAny(constraint *CharSet, index int) PossibleLines {
 		return w.Filter(rune('a'+bits.TrailingZeros32(lBits)), index)
 	}
 
+	if w.count <= sparseWordsThreshold {
+		return w.filterAnySparse(letters, index)
+	}
+	return w.filterAnyDense(lBits, nAllowed, index)
+}
+
+func (w *Words) filterAnySparse(letterBits uint32, index int) PossibleLines {
+	words := w.bucket.words
+	var kept [sparseWordsThreshold]int
+	keptCount := 0
+	for k := w.firstNZ; k <= w.lastNZ; k++ {
+		wb := w.bits[k]
+		base := k << 6
+		for wb != 0 {
+			tz := bits.TrailingZeros64(wb)
+			wb &= wb - 1
+			wi := base + tz
+			if letterBits&(uint32(1)<<uint(words[wi][index]-minChar)) != 0 {
+				kept[keptCount] = wi
+				keptCount++
+			}
+		}
+	}
+	if keptCount == w.count {
+		return w
+	}
+	return buildWordsFromKept(w.bucket, kept[:keptCount])
+}
+
+func (w *Words) filterAnyDense(lBits uint32, nAllowed int, index int) PossibleLines {
 	posMasks := &w.bucket.charMask[index]
 	var stackBuf [256]uint64
 	var buf []uint64
@@ -630,6 +704,36 @@ func (w *Words) Filter(constraint rune, index int) PossibleLines {
 	if constraint < 'a' || constraint > 'z' {
 		return MakeImpossible(w.bucket.wordLen)
 	}
+	if w.count <= sparseWordsThreshold {
+		return w.filterRuneSparse(byte(constraint), index)
+	}
+	return w.filterRuneDense(constraint, index)
+}
+
+func (w *Words) filterRuneSparse(target byte, index int) PossibleLines {
+	words := w.bucket.words
+	var kept [sparseWordsThreshold]int
+	keptCount := 0
+	for k := w.firstNZ; k <= w.lastNZ; k++ {
+		wb := w.bits[k]
+		base := k << 6
+		for wb != 0 {
+			tz := bits.TrailingZeros64(wb)
+			wb &= wb - 1
+			wi := base + tz
+			if words[wi][index] == target {
+				kept[keptCount] = wi
+				keptCount++
+			}
+		}
+	}
+	if keptCount == w.count {
+		return w
+	}
+	return buildWordsFromKept(w.bucket, kept[:keptCount])
+}
+
+func (w *Words) filterRuneDense(constraint rune, index int) PossibleLines {
 	cm := w.bucket.charMask[index][constraint-'a']
 	var stackBuf [256]uint64
 	var buf []uint64
@@ -650,6 +754,166 @@ func (w *Words) Filter(constraint rune, index int) PossibleLines {
 			continue
 		}
 		v := s & cm[k]
+		buf[k] = v
+		if v != s {
+			changed = true
+		}
+		if v != 0 {
+			if newFirst == -1 {
+				newFirst = k
+			}
+			newLast = k
+			count += bits.OnesCount64(v)
+		}
+	}
+
+	if !changed {
+		return w
+	}
+	return makeWordsFromBuf(w.bucket, buf, count, newFirst, newLast)
+}
+
+func (w *Words) FilterCells(cells []CharSet, mask uint64) PossibleLines {
+	if mask == 0 {
+		return w
+	}
+	var activeMask uint64
+	for m := mask; m != 0; m &= m - 1 {
+		pos := bits.TrailingZeros64(m)
+		letters := cells[pos].bits & allLettersBits
+		if letters == 0 {
+			return MakeImpossible(w.bucket.wordLen)
+		}
+		if letters != allLettersBits {
+			activeMask |= uint64(1) << uint(pos)
+		}
+	}
+	if activeMask == 0 {
+		return w
+	}
+	if w.count <= sparseWordsThreshold {
+		return w.filterCellsSparse(cells, activeMask)
+	}
+	return w.filterCellsDense(cells, activeMask)
+}
+
+func (w *Words) filterCellsSparse(cells []CharSet, activeMask uint64) PossibleLines {
+	words := w.bucket.words
+	var kept [sparseWordsThreshold]int
+	keptCount := 0
+	for k := w.firstNZ; k <= w.lastNZ; k++ {
+		wb := w.bits[k]
+		base := k << 6
+		for wb != 0 {
+			tz := bits.TrailingZeros64(wb)
+			wb &= wb - 1
+			wi := base + tz
+			word := words[wi]
+			match := true
+			for m := activeMask; m != 0; m &= m - 1 {
+				pos := bits.TrailingZeros64(m)
+				if cells[pos].bits&(uint32(1)<<uint(word[pos]-minChar)) == 0 {
+					match = false
+					break
+				}
+			}
+			if match {
+				kept[keptCount] = wi
+				keptCount++
+			}
+		}
+	}
+	if keptCount == w.count {
+		return w
+	}
+	return buildWordsFromKept(w.bucket, kept[:keptCount])
+}
+
+func (w *Words) filterCellsDense(cells []CharSet, activeMask uint64) PossibleLines {
+	var singleMasks [64][]uint64
+	numSingle := 0
+
+	type multiConstraint struct {
+		posMasks *[26][]uint64
+		bits     uint32
+		useDrop  bool
+	}
+	var multis [64]multiConstraint
+	numMulti := 0
+
+	charMask := w.bucket.charMask
+	for m := activeMask; m != 0; m &= m - 1 {
+		pos := bits.TrailingZeros64(m)
+		lBits := (cells[pos].bits & allLettersBits) >> 1
+		if lBits&(lBits-1) == 0 {
+			singleMasks[numSingle] = charMask[pos][bits.TrailingZeros32(lBits)]
+			numSingle++
+		} else {
+			nAllowed := bits.OnesCount32(lBits)
+			if nAllowed > 13 {
+				multis[numMulti] = multiConstraint{
+					posMasks: &charMask[pos],
+					bits:     uint32(0x3ffffff) &^ lBits,
+					useDrop:  true,
+				}
+			} else {
+				multis[numMulti] = multiConstraint{
+					posMasks: &charMask[pos],
+					bits:     lBits,
+					useDrop:  false,
+				}
+			}
+			numMulti++
+		}
+	}
+
+	var stackBuf [256]uint64
+	var buf []uint64
+	if w.lastNZ < len(stackBuf) {
+		buf = stackBuf[:w.lastNZ+1]
+	} else {
+		buf = make([]uint64, w.lastNZ+1)
+	}
+
+	count := 0
+	newFirst, newLast := -1, -1
+	changed := false
+
+	for k := w.firstNZ; k <= w.lastNZ; k++ {
+		s := w.bits[k]
+		if s == 0 {
+			buf[k] = 0
+			continue
+		}
+		v := s
+		for i := range numSingle {
+			v &= singleMasks[i][k]
+			if v == 0 {
+				break
+			}
+		}
+		if v != 0 {
+			for i := range numMulti {
+				mc := &multis[i]
+				pm := mc.posMasks
+				if mc.useDrop {
+					var drop uint64
+					for b := mc.bits; b != 0; b &= b - 1 {
+						drop |= pm[bits.TrailingZeros32(b)][k]
+					}
+					v &^= drop
+				} else {
+					var keep uint64
+					for b := mc.bits; b != 0; b &= b - 1 {
+						keep |= pm[bits.TrailingZeros32(b)][k]
+					}
+					v &= keep
+				}
+				if v == 0 {
+					break
+				}
+			}
+		}
 		buf[k] = v
 		if v != s {
 			changed = true
@@ -936,6 +1200,20 @@ func (b *BlockBefore) Filter(constraint rune, index int) PossibleLines {
 	return b.build(b.lines.Filter(constraint, index-1))
 }
 
+func (b *BlockBefore) FilterCells(cells []CharSet, mask uint64) PossibleLines {
+	if mask == 0 {
+		return b
+	}
+	if mask&1 != 0 && !cells[0].HasBlock() {
+		return MakeImpossible(b.NumLetters())
+	}
+	rem := mask >> 1
+	if rem == 0 {
+		return b
+	}
+	return b.build(b.lines.FilterCells(cells[1:], rem))
+}
+
 func (b *BlockBefore) RemoveWordOptions(words []string) PossibleLines {
 	return b.build(b.lines.RemoveWordOptions(words))
 }
@@ -1068,6 +1346,22 @@ func (b *BlockAfter) Filter(constraint rune, index int) PossibleLines {
 		return MakeImpossible(b.NumLetters())
 	}
 	return b.build(b.lines.Filter(constraint, index))
+}
+
+func (b *BlockAfter) FilterCells(cells []CharSet, mask uint64) PossibleLines {
+	if mask == 0 {
+		return b
+	}
+	fl := b.lines.NumLetters()
+	blockMask := uint64(1) << uint(fl)
+	if mask&blockMask != 0 && !cells[fl].HasBlock() {
+		return MakeImpossible(b.NumLetters())
+	}
+	rem := mask &^ blockMask
+	if rem == 0 {
+		return b
+	}
+	return b.build(b.lines.FilterCells(cells[:fl], rem))
 }
 
 func (b *BlockAfter) RemoveWordOptions(words []string) PossibleLines {
@@ -1214,6 +1508,24 @@ func (t *TrailingBlocks) Filter(constraint rune, index int) PossibleLines {
 		return MakeImpossible(t.NumLetters())
 	}
 	return t.build(t.lines.Filter(constraint, index))
+}
+
+func (t *TrailingBlocks) FilterCells(cells []CharSet, mask uint64) PossibleLines {
+	if mask == 0 {
+		return t
+	}
+	fl := t.lines.NumLetters()
+	for bm := mask >> uint(fl); bm != 0; bm &= bm - 1 {
+		off := bits.TrailingZeros64(bm)
+		if off < t.trailing && !cells[fl+off].HasBlock() {
+			return MakeImpossible(t.NumLetters())
+		}
+	}
+	rem := mask & ((uint64(1) << uint(fl)) - 1)
+	if rem == 0 {
+		return t
+	}
+	return t.build(t.lines.FilterCells(cells[:fl], rem))
 }
 
 func (t *TrailingBlocks) RemoveWordOptions(words []string) PossibleLines {
@@ -1423,6 +1735,32 @@ func (b *BlockBetween) Filter(constraint rune, index int) PossibleLines {
 		return b.build(b.first.Filter(constraint, index), b.second)
 	}
 	return b.build(b.first, b.second.Filter(constraint, index-fl-1))
+}
+
+func (b *BlockBetween) FilterCells(cells []CharSet, mask uint64) PossibleLines {
+	if mask == 0 {
+		return b
+	}
+	fl := b.first.NumLetters()
+	midBit := uint64(1) << uint(fl)
+	if mask&midBit != 0 && !cells[fl].HasBlock() {
+		return MakeImpossible(b.NumLetters())
+	}
+	firstMask := mask & ((uint64(1) << uint(fl)) - 1)
+	secondMask := mask >> uint(fl+1)
+
+	newFirst := b.first
+	if firstMask != 0 {
+		newFirst = b.first.FilterCells(cells[:fl], firstMask)
+		if isImpossible(newFirst) {
+			return MakeImpossible(b.NumLetters())
+		}
+	}
+	newSecond := b.second
+	if secondMask != 0 {
+		newSecond = b.second.FilterCells(cells[fl+1:], secondMask)
+	}
+	return b.build(newFirst, newSecond)
 }
 
 func (b *BlockBetween) RemoveWordOptions(words []string) PossibleLines {
@@ -1713,6 +2051,37 @@ func (c *Compound) Filter(constraint rune, index int) PossibleLines {
 	return MakeCompound(filtered, c.numLetters)
 }
 
+func (c *Compound) FilterCells(cells []CharSet, mask uint64) PossibleLines {
+	if mask == 0 {
+		return c
+	}
+	var stackBuf [32]PossibleLines
+	var filtered []PossibleLines
+	changed := false
+	for i, p := range c.possibilities {
+		f := p.FilterCells(cells, mask)
+		if !changed {
+			if f == p {
+				continue
+			}
+			changed = true
+			if len(c.possibilities) <= len(stackBuf) {
+				filtered = stackBuf[:i]
+			} else {
+				filtered = make([]PossibleLines, i, len(c.possibilities))
+			}
+			copy(filtered, c.possibilities[:i])
+		}
+		if !isImpossible(f) {
+			filtered = append(filtered, f)
+		}
+	}
+	if !changed {
+		return c
+	}
+	return MakeCompound(filtered, c.numLetters)
+}
+
 func (c *Compound) RemoveWordOptions(words []string) PossibleLines {
 	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
@@ -1869,6 +2238,16 @@ func (d *Definite) Filter(constraint rune, index int) PossibleLines {
 		return d
 	}
 	return MakeImpossible(len(d.line.Line))
+}
+
+func (d *Definite) FilterCells(cells []CharSet, mask uint64) PossibleLines {
+	for m := mask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		if !(&cells[idx]).Contains(d.line.Line[idx]) {
+			return MakeImpossible(len(d.line.Line))
+		}
+	}
+	return d
 }
 
 func (d *Definite) RemoveWordOptions(words []string) PossibleLines {
