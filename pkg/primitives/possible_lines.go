@@ -278,20 +278,54 @@ type Words struct {
 	lastNZ    int
 }
 
+func isASCIILowerWord(w string) bool {
+	if len(w) == 0 {
+		return false
+	}
+	for i := 0; i < len(w); i++ {
+		if w[i] < 'a' || w[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
 func MakeWordsFromPreferredAndObscure(preferred, obscure []string, numLetters int) PossibleLines {
 	if len(preferred) == 0 && len(obscure) == 0 {
-		return MakeImpossible(numLetters)
+		return MakeImpossible(max(numLetters, 0))
 	}
-	if len(preferred) == 1 && len(obscure) == 0 {
-		return makeDefinite(ConcreteLine{Line: []rune(preferred[0]), Words: []string{preferred[0]}}, true)
+	all := make([]string, 0, len(preferred)+len(obscure))
+	wordLen := 0
+	for _, w := range preferred {
+		if !isASCIILowerWord(w) {
+			continue
+		}
+		if wordLen == 0 {
+			wordLen = len(w)
+		} else if len(w) != wordLen {
+			continue
+		}
+		all = append(all, w)
 	}
-	if len(preferred) == 0 && len(obscure) == 1 {
-		return makeDefinite(ConcreteLine{Line: []rune(obscure[0]), Words: []string{obscure[0]}}, false)
+	numPref := len(all)
+	for _, w := range obscure {
+		if !isASCIILowerWord(w) {
+			continue
+		}
+		if wordLen == 0 {
+			wordLen = len(w)
+		} else if len(w) != wordLen {
+			continue
+		}
+		all = append(all, w)
 	}
-	all := make([]string, len(preferred)+len(obscure))
-	copy(all, preferred)
-	copy(all[len(preferred):], obscure)
-	b := newWordBucket(all, len(preferred))
+	if len(all) == 0 {
+		return MakeImpossible(max(numLetters, 0))
+	}
+	if len(all) == 1 {
+		return makeDefinite(ConcreteLine{Line: []rune(all[0]), Words: []string{all[0]}}, numPref > 0)
+	}
+	b := newWordBucket(all, numPref)
 	return &Words{
 		bucket:    b,
 		bits:      b.allMask,
@@ -304,16 +338,41 @@ func MakeWordsFromPreferredAndObscure(preferred, obscure []string, numLetters in
 
 func MakeWords(allWords []string, obscureIdx int, numLetters int) PossibleLines {
 	if len(allWords) == 0 {
-		return MakeImpossible(numLetters)
+		return MakeImpossible(max(numLetters, 0))
 	}
-	if len(allWords) == 1 {
-		return makeDefinite(ConcreteLine{Line: []rune(allWords[0]), Words: []string{allWords[0]}}, obscureIdx > 0)
+	if obscureIdx < 0 {
+		obscureIdx = 0
+	} else if obscureIdx > len(allWords) {
+		obscureIdx = len(allWords)
 	}
-	b := newWordBucket(allWords, obscureIdx)
+	filtered := make([]string, 0, len(allWords))
+	wordLen := 0
+	numPref := 0
+	for i, w := range allWords {
+		if !isASCIILowerWord(w) {
+			continue
+		}
+		if wordLen == 0 {
+			wordLen = len(w)
+		} else if len(w) != wordLen {
+			continue
+		}
+		filtered = append(filtered, w)
+		if i < obscureIdx {
+			numPref++
+		}
+	}
+	if len(filtered) == 0 {
+		return MakeImpossible(max(numLetters, 0))
+	}
+	if len(filtered) == 1 {
+		return makeDefinite(ConcreteLine{Line: []rune(filtered[0]), Words: []string{filtered[0]}}, numPref > 0)
+	}
+	b := newWordBucket(filtered, numPref)
 	return &Words{
 		bucket:    b,
 		bits:      b.allMask,
-		count:     len(allWords),
+		count:     len(filtered),
 		prefCount: b.numPref,
 		firstNZ:   0,
 		lastNZ:    b.numChunks - 1,

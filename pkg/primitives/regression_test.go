@@ -199,3 +199,49 @@ func collectLineStrings(pl PossibleLines) []string {
 	}
 	return out
 }
+
+func TestBugRegression_MakeWordsFiltersInvalidASCIIAndLength(t *testing.T) {
+	// Multi-byte UTF-8 and non-letter ASCII words should be filtered out rather than panicking.
+	pl := MakeWordsFromPreferredAndObscure(
+		[]string{"éé", "0000", "CATS", "card", "ab"},
+		[]string{"ññ", "1234", "dart"},
+		4,
+	)
+	if diff := cmp.Diff([]string{"card", "dart"}, collectLineStrings(pl)); diff != "" {
+		t.Fatalf("MakeWordsFromPreferredAndObscure filtered mismatch (-want +got):\n%s", diff)
+	}
+	if pl.PrefPossibilities() != 1 || pl.MaxPossibilities() != 2 {
+		t.Fatalf("counts = (%d, pref=%d), want (2, 1)", pl.MaxPossibilities(), pl.PrefPossibilities())
+	}
+
+	// Verify CharsAt and CharCountsAt work safely across all positions.
+	for pos := range 4 {
+		var cs CharSet
+		pl.CharsAt(&cs, pos)
+		var cnt, pref [27]int64
+		pl.CharCountsAt(&cnt, &pref, pos)
+	}
+
+	// Single surviving obscure word in MakeWords preserves obscure metadata.
+	singleObsc := MakeWords([]string{"000", "éa", "cat"}, 2, 3)
+	if singleObsc.MaxPossibilities() != 1 || singleObsc.PrefPossibilities() != 0 {
+		t.Fatalf("single surviving obscure MakeWords = (%d, pref=%d), want (1, 0)",
+			singleObsc.MaxPossibilities(), singleObsc.PrefPossibilities())
+	}
+	for pos := range 3 {
+		var cs CharSet
+		singleObsc.CharsAt(&cs, pos)
+		var cnt, pref [27]int64
+		singleObsc.CharCountsAt(&cnt, &pref, pos)
+	}
+
+	// All invalid words -> Impossible.
+	allInvalid := MakeWordsFromPreferredAndObscure([]string{"éé", "0000"}, []string{"ABCD"}, 4)
+	if !isActuallyImpossible(allInvalid) {
+		t.Fatalf("expected Impossible when all words are invalid, got %T", allInvalid)
+	}
+	allInvalidMakeWords := MakeWords([]string{"éé", "0000"}, 1, 4)
+	if !isActuallyImpossible(allInvalidMakeWords) {
+		t.Fatalf("expected Impossible from MakeWords when all words are invalid, got %T", allInvalidMakeWords)
+	}
+}

@@ -92,6 +92,9 @@ func AllPossibleLines(ctx context.Context, p AllPossibleLinesParams) (primitives
 		if l < pp.minWordLength || l > pp.maxWordLength {
 			continue
 		}
+		if !isASCIILowerWord(word) {
+			continue
+		}
 		if _, skip := excluded[word]; skip {
 			continue
 		}
@@ -105,6 +108,9 @@ func AllPossibleLines(ctx context.Context, p AllPossibleLinesParams) (primitives
 	for _, word := range pp.obscureWords {
 		l := len(word)
 		if l < pp.minWordLength || l > pp.maxWordLength {
+			continue
+		}
+		if !isASCIILowerWord(word) {
 			continue
 		}
 		if _, skip := excluded[word]; skip {
@@ -179,6 +185,18 @@ func AllPossibleLines(ctx context.Context, p AllPossibleLinesParams) (primitives
 	}
 
 	return anyLine[pp.lineLength], ctx.Err()
+}
+
+func isASCIILowerWord(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func isImpossible(p primitives.PossibleLines) bool {
