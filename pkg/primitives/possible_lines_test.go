@@ -1335,13 +1335,13 @@ func TestBlockBetween(t *testing.T) {
 	})
 
 	t.Run("Iterate", func(t *testing.T) {
-		iterFirst := MakeWordsFromPreferredAndObscure([]string{"X", "Y"}, []string{}, 2)
-		iterSecond := MakeWordsFromPreferredAndObscure([]string{"Z"}, []string{}, 1)
+		iterFirst := MakeWordsFromPreferredAndObscure([]string{"x", "y"}, []string{}, 1)
+		iterSecond := MakeWordsFromPreferredAndObscure([]string{"z"}, []string{}, 1)
 		bbIter := MakeBlockBetween(iterFirst, iterSecond)
 		iteratedCount := 0
 		expectedIterLines := map[string]bool{
-			"X" + string(kBlocked) + "Z": true,
-			"Y" + string(kBlocked) + "Z": true,
+			"x" + string(kBlocked) + "z": true,
+			"y" + string(kBlocked) + "z": true,
 		}
 		actualLines := map[string]bool{}
 		for l := range bbIter.Iterate() {
@@ -1359,26 +1359,26 @@ func TestBlockBetween(t *testing.T) {
 	t.Run("MakeChoice", func(t *testing.T) {
 		// Case 1: First part has choices
 		t.Run("first part choices", func(t *testing.T) {
-			choiceFirstInner := MakeWordsFromPreferredAndObscure([]string{"F1", "F2"}, []string{}, 2)
+			choiceFirstInner := MakeWordsFromPreferredAndObscure([]string{"fa", "fb"}, []string{}, 2)
 			bbChoice1 := MakeBlockBetween(choiceFirstInner, secondInner) // secondInner is ("cd")
 			cs1 := bbChoice1.MakeChoice()
-			if cs1.Choice.FirstOrNull() == nil || string(cs1.Choice.FirstOrNull().Line) != "F1"+string(kBlocked)+"cd" {
+			if cs1.Choice.FirstOrNull() == nil || string(cs1.Choice.FirstOrNull().Line) != "fa"+string(kBlocked)+"cd" {
 				t.Errorf("MakeChoice case 1 Choice error, got %v", cs1.Choice.FirstOrNull())
 			}
-			if cs1.Remaining.FirstOrNull() == nil || string(cs1.Remaining.FirstOrNull().Line) != "F2"+string(kBlocked)+"cd" {
+			if cs1.Remaining.FirstOrNull() == nil || string(cs1.Remaining.FirstOrNull().Line) != "fb"+string(kBlocked)+"cd" {
 				t.Errorf("MakeChoice case 1 Remaining error, got %v", cs1.Remaining.FirstOrNull())
 			}
 		})
 
 		// Case 2: First part no choice, second part has choices
 		t.Run("second part choices", func(t *testing.T) {
-			choiceSecondInner := MakeWordsFromPreferredAndObscure([]string{"S1", "S2"}, []string{}, 2)
+			choiceSecondInner := MakeWordsFromPreferredAndObscure([]string{"sa", "sb"}, []string{}, 2)
 			bbChoice2 := MakeBlockBetween(firstInner, choiceSecondInner) // firstInner is ("ab")
 			cs2 := bbChoice2.MakeChoice()
-			if cs2.Choice.FirstOrNull() == nil || string(cs2.Choice.FirstOrNull().Line) != "ab"+string(kBlocked)+"S1" {
+			if cs2.Choice.FirstOrNull() == nil || string(cs2.Choice.FirstOrNull().Line) != "ab"+string(kBlocked)+"sa" {
 				t.Errorf("MakeChoice case 2 Choice error, got %v", cs2.Choice.FirstOrNull())
 			}
-			if cs2.Remaining.FirstOrNull() == nil || string(cs2.Remaining.FirstOrNull().Line) != "ab"+string(kBlocked)+"S2" {
+			if cs2.Remaining.FirstOrNull() == nil || string(cs2.Remaining.FirstOrNull().Line) != "ab"+string(kBlocked)+"sb" {
 				t.Errorf("MakeChoice case 2 Remaining error, got %v", cs2.Remaining.FirstOrNull())
 			}
 		})
@@ -1500,8 +1500,8 @@ func TestCompound(t *testing.T) {
 	})
 
 	t.Run("DefinitelyBlockedAt", func(t *testing.T) {
-		pBlock1 := MakeBlockBefore(MakeWordsFromPreferredAndObscure([]string{"X"}, []string{}, 1))
-		pBlock2 := MakeBlockBefore(MakeWordsFromPreferredAndObscure([]string{"Y"}, []string{}, 1))
+		pBlock1 := MakeBlockBefore(MakeWordsFromPreferredAndObscure([]string{"x"}, []string{}, 1))
+		pBlock2 := MakeBlockBefore(MakeWordsFromPreferredAndObscure([]string{"y"}, []string{}, 1))
 		pNonBlock := MakeWordsFromPreferredAndObscure([]string{"ab"}, []string{}, 2)
 
 		testCases := []struct {
@@ -1667,12 +1667,12 @@ func TestCompound(t *testing.T) {
 	})
 
 	t.Run("Iterate", func(t *testing.T) {
-		iterP1 := MakeWordsFromPreferredAndObscure([]string{"X1", "X2"}, []string{}, 2)
-		iterP2 := MakeWordsFromPreferredAndObscure([]string{"Y1"}, []string{}, 2)
+		iterP1 := MakeWordsFromPreferredAndObscure([]string{"xa", "xb"}, []string{}, 2)
+		iterP2 := MakeWordsFromPreferredAndObscure([]string{"ya"}, []string{}, 2)
 		compoundIter := MakeCompound([]PossibleLines{iterP1, iterP2}, 2).(*Compound)
 
 		actualLines := collectLines(compoundIter)
-		expectedIter := []string{"X1", "X2", "Y1"} // Order depends on Compound.possibilities and inner iter
+		expectedIter := []string{"xa", "xb", "ya"} // Order depends on Compound.possibilities and inner iter
 
 		mapActual := make(map[string]int)
 		for _, l := range actualLines {
@@ -1688,10 +1688,10 @@ func TestCompound(t *testing.T) {
 	})
 
 	t.Run("MakeChoice", func(t *testing.T) {
-		cpChoice1 := MakeWordsFromPreferredAndObscure([]string{"C1"}, []string{}, 2)
-		cpChoice2 := MakeWordsFromPreferredAndObscure([]string{"C2"}, []string{}, 2)
-		cpChoice3 := MakeWordsFromPreferredAndObscure([]string{"C3"}, []string{}, 2)
-		cpChoice4 := MakeWordsFromPreferredAndObscure([]string{"C4"}, []string{}, 2)
+		cpChoice1 := MakeWordsFromPreferredAndObscure([]string{"ca"}, []string{}, 2)
+		cpChoice2 := MakeWordsFromPreferredAndObscure([]string{"cb"}, []string{}, 2)
+		cpChoice3 := MakeWordsFromPreferredAndObscure([]string{"cc"}, []string{}, 2)
+		cpChoice4 := MakeWordsFromPreferredAndObscure([]string{"cd"}, []string{}, 2)
 		// This setup will result in a *Compound
 		compoundToChooseInstance := MakeCompound([]PossibleLines{cpChoice1, cpChoice2, cpChoice3, cpChoice4}, 2)
 		compoundToChoose, ok := compoundToChooseInstance.(*Compound)
@@ -1707,13 +1707,13 @@ func TestCompound(t *testing.T) {
 		}
 		// Check content of choices (relies on order of possibilities in Compound and default split logic)
 		choiceActualLines := collectLines(choiceStep.Choice)
-		choiceExpectedLines := []string{"C1", "C2"}
+		choiceExpectedLines := []string{"ca", "cb"}
 		if diff := cmp.Diff(choiceExpectedLines, choiceActualLines); diff != "" {
 			t.Errorf("MakeChoice.Choice lines: -want +got %s", diff)
 		}
 
 		remainingActualLines := collectLines(choiceStep.Remaining)
-		remainingExpectedLines := []string{"C3", "C4"}
+		remainingExpectedLines := []string{"cc", "cd"}
 		if diff := cmp.Diff(remainingExpectedLines, remainingActualLines); diff != "" {
 			t.Errorf("MakeChoice.Remaining lines: -want +got %s", diff)
 		}

@@ -109,3 +109,29 @@ func TestAllPossibleLines_RejectsLineLengthAboveMax(t *testing.T) {
 		}
 	}
 }
+
+func TestAllPossibleLines_FiltersNonASCIILowerWords(t *testing.T) {
+	minL, maxL := 3, 4
+	pl, err := AllPossibleLines(context.Background(), AllPossibleLinesParams{
+		LineLength:     4,
+		PreferredWords: []string{"éé", "000", "CAT", "a-b", "i\u0307a", "cat"},
+		ObscureWords:   []string{"ññ", "1234", "DOG", "dog"},
+		MinWordLength:  &minL,
+		MaxWordLength:  &maxL,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Only "cat" and "dog" (length 3) are valid -> "cat`", "`cat", "dog`", "`dog" = 4 lines.
+	if got := pl.MaxPossibilities(); got != 4 {
+		t.Fatalf("MaxPossibilities() = %d, want 4", got)
+	}
+	for cl := range pl.Iterate() {
+		for _, w := range cl.Words {
+			if w != "cat" && w != "dog" {
+				t.Errorf("unexpected word %q in line %q", w, string(cl.Line))
+			}
+		}
+	}
+}

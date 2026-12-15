@@ -340,6 +340,40 @@ func TestGenerator_ExhaustiveSmallCompleteness(t *testing.T) {
 	}
 }
 
+func TestPossibleGrids_IgnoresNonASCIILowerWords(t *testing.T) {
+	t.Run("multi-byte UTF-8 word does not panic", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(1, 2))
+		gen := CreateGenerator(4, []string{"éé", "cat"}, nil, nil, rng, GeneratorParams{
+			MinWordLength: 3,
+			MaxWordLength: 4,
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		for range gen.PossibleGrids(ctx) {
+			break
+		}
+	})
+
+	t.Run("non-letter ASCII word alongside 26 seven-letter words does not panic", func(t *testing.T) {
+		words := make([]string, 0, 28)
+		for ch := byte('a'); ch <= 'z'; ch++ {
+			words = append(words, string([]byte{ch, ch, ch, ch, ch, ch, ch}))
+		}
+		words = append(words, "000", "aaa")
+
+		rng := rand.New(rand.NewPCG(1, 2))
+		gen := CreateGenerator(7, words, nil, nil, rng, GeneratorParams{
+			MinWordLength: 3,
+			MaxWordLength: 7,
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		for range gen.PossibleGrids(ctx) {
+			break
+		}
+	})
+}
+
 func BenchmarkPossibleGrids(b *testing.B) {
 	words := loadWords(b)
 	b.ReportAllocs()
