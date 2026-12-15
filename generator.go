@@ -220,6 +220,8 @@ type cspRunner struct {
 	rowPref [27]int64
 	colCnt  [27]int64
 	colPref [27]int64
+
+	ops primitives.LineOps
 }
 
 func luby(i int) int {
@@ -304,11 +306,13 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 			return true
 		}
 
-		// Exclude newly claimed words from every other line immediately.
+		// Exclude newly claimed words from every other line immediately, sharing one
+		// pointer-keyed memo table across all lines that share sub-DAG nodes.
+		r.ops.ResetWordRemover(newlyClaimed)
 		for i := range n {
 			if dir != DirectionHorizontal || i != idx {
 				old := st.across[i]
-				nw := old.RemoveWordOptions(newlyClaimed)
+				nw := r.ops.RemoveWordOptions(old)
 				if nw.MaxPossibilities() == 0 {
 					r.rowW[i] += 1.0
 					return false
@@ -320,7 +324,7 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 			}
 			if dir != DirectionVertical || i != idx {
 				old := st.down[i]
-				nw := old.RemoveWordOptions(newlyClaimed)
+				nw := r.ops.RemoveWordOptions(old)
 				if nw.MaxPossibilities() == 0 {
 					r.colW[i] += 1.0
 					return false
@@ -381,7 +385,7 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 					continue
 				}
 				allowed := primitives.CharSetFromBits(^old.Bits())
-				line.CharsAt(&allowed, col)
+				r.ops.CharsAt(line, &allowed, col)
 				nw := primitives.CharSetFromBits(old.Bits() & allowed.Bits())
 				if nw.IsEmpty() {
 					r.rowW[row] += 1.0
@@ -421,7 +425,7 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 					continue
 				}
 				allowed := primitives.CharSetFromBits(^old.Bits())
-				line.CharsAt(&allowed, row)
+				r.ops.CharsAt(line, &allowed, row)
 				nw := primitives.CharSetFromBits(old.Bits() & allowed.Bits())
 				if nw.IsEmpty() {
 					r.rowW[row] += 1.0
@@ -450,9 +454,9 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 				cellMask &^= uint64(1) << uint(col)
 				cell := &st.cells[row*n+col]
 				if ch, single := cell.SingleRune(); single {
-					cur = cur.Filter(ch, col)
+					cur = r.ops.Filter(cur, ch, col)
 				} else {
-					cur = cur.FilterAny(cell, col)
+					cur = r.ops.FilterAny(cur, cell, col)
 				}
 				if cur.MaxPossibilities() == 0 {
 					r.rowW[row] += 1.0
@@ -480,9 +484,9 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 				cellMask &^= uint64(1) << uint(row)
 				cell := &st.cells[row*n+col]
 				if ch, single := cell.SingleRune(); single {
-					cur = cur.Filter(ch, row)
+					cur = r.ops.Filter(cur, ch, row)
 				} else {
-					cur = cur.FilterAny(cell, row)
+					cur = r.ops.FilterAny(cur, cell, row)
 				}
 				if cur.MaxPossibilities() == 0 {
 					r.rowW[row] += 1.0
@@ -513,7 +517,7 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 			for i := range n {
 				if rowCap := st.across[i].MinBlocks() + rowSlack; rowCap < n {
 					old := st.across[i]
-					nw := old.FilterMaxBlocks(rowCap)
+					nw := r.ops.FilterMaxBlocks(old, rowCap)
 					if nw.MaxPossibilities() == 0 {
 						r.rowW[i] += 1.0
 						return false
@@ -525,7 +529,7 @@ func (r *cspRunner) propagate(ctx context.Context, st *cspState, dirtyAcross, di
 				}
 				if colCap := st.down[i].MinBlocks() + colSlack; colCap < n {
 					old := st.down[i]
-					nw := old.FilterMaxBlocks(colCap)
+					nw := r.ops.FilterMaxBlocks(old, colCap)
 					if nw.MaxPossibilities() == 0 {
 						r.colW[i] += 1.0
 						return false
@@ -655,9 +659,9 @@ func (r *cspRunner) search(ctx context.Context, st *cspState, yield func(Grid) b
 		ch := rune(kBlockedRune + bestBit)
 
 		// Left branch: cell(row, col) = ch.
-		nextRow := st.across[row].Filter(ch, col)
+		nextRow := r.ops.Filter(st.across[row], ch, col)
 		if nextRow.MaxPossibilities() > 0 {
-			nextCol := st.down[col].Filter(ch, row)
+			nextCol := r.ops.Filter(st.down[col], ch, row)
 			if nextCol.MaxPossibilities() > 0 {
 				child := st.clone()
 				child.cells[cellIdx] = primitives.CharSetFromBits(uint32(1) << uint(bestBit))
@@ -693,11 +697,11 @@ func (r *cspRunner) search(ctx context.Context, st *cspState, yield func(Grid) b
 
 		var remRow, remCol primitives.PossibleLines
 		if single, ok := remCS.SingleRune(); ok {
-			remRow = st.across[row].Filter(single, col)
-			remCol = st.down[col].Filter(single, row)
+			remRow = r.ops.Filter(st.across[row], single, col)
+			remCol = r.ops.Filter(st.down[col], single, row)
 		} else {
-			remRow = st.across[row].FilterAny(&remCS, col)
-			remCol = st.down[col].FilterAny(&remCS, row)
+			remRow = r.ops.FilterAny(st.across[row], &remCS, col)
+			remCol = r.ops.FilterAny(st.down[col], &remCS, row)
 		}
 		if remRow.MaxPossibilities() == 0 || remCol.MaxPossibilities() == 0 {
 			r.rowW[row] += 1.0
@@ -932,8 +936,8 @@ func (r *cspRunner) pickBestCellBit(st *cspState, row, col int) int {
 	r.rowPref = [27]int64{}
 	r.colCnt = [27]int64{}
 	r.colPref = [27]int64{}
-	st.across[row].CharCountsAt(&r.rowCnt, &r.rowPref, col)
-	st.down[col].CharCountsAt(&r.colCnt, &r.colPref, row)
+	r.ops.CharCountsAt(st.across[row], &r.rowCnt, &r.rowPref, col)
+	r.ops.CharCountsAt(st.down[col], &r.colCnt, &r.colPref, row)
 
 	bestBit := -1
 	bestScore := -1e30

@@ -1738,3 +1738,306 @@ func collectLines(pl PossibleLines) []string {
 	}
 	return lines
 }
+
+// buildCanonicalSuffixDAG builds the same canonical shared suffix DAG grammar as
+// internal.AllPossibleLines for testing DAG sharing and equivalence within primitives.
+func buildCanonicalSuffixDAG(lineLength, minWordLen int, prefByLen, obscByLen map[int][]string) PossibleLines {
+	wordsByLen := make([]PossibleLines, lineLength+1)
+	for l := range lineLength + 1 {
+		if l < minWordLen {
+			wordsByLen[l] = MakeImpossible(l)
+			continue
+		}
+		wordsByLen[l] = MakeWordsFromPreferredAndObscure(prefByLen[l], obscByLen[l], l)
+	}
+
+	anyLine := make([]PossibleLines, lineLength+1)
+	for l := range lineLength + 1 {
+		if l < minWordLen {
+			anyLine[l] = MakeImpossible(l)
+			continue
+		}
+		var parts []PossibleLines
+		if !isImpossible(wordsByLen[l]) {
+			parts = append(parts, wordsByLen[l])
+		}
+		if l-1 >= minWordLen && !isImpossible(anyLine[l-1]) {
+			parts = append(parts, MakeBlockBefore(anyLine[l-1]))
+		}
+		for w := minWordLen; w < l; w++ {
+			if isImpossible(wordsByLen[w]) {
+				continue
+			}
+			parts = append(parts, MakeTrailingBlocks(wordsByLen[w], l-w))
+		}
+		for w := minWordLen; w <= l-1-minWordLen; w++ {
+			rem := l - 1 - w
+			if isImpossible(wordsByLen[w]) || isImpossible(anyLine[rem]) {
+				continue
+			}
+			parts = append(parts, MakeBlockBetween(wordsByLen[w], anyLine[rem]))
+		}
+		anyLine[l] = MakeCompound(parts, l)
+	}
+	return anyLine[lineLength]
+}
+
+// countUniqueCompounds walks a PossibleLines graph by pointer identity and
+// returns the number of unique *Compound nodes reachable from root.
+func countUniqueCompounds(root PossibleLines) int {
+	seen := make(map[PossibleLines]struct{})
+	compounds := make(map[*Compound]struct{})
+	var walk func(PossibleLines)
+	walk = func(p PossibleLines) {
+		if p == nil {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		switch n := p.(type) {
+		case *Compound:
+			compounds[n] = struct{}{}
+			for _, child := range n.possibilities {
+				walk(child)
+			}
+		case *BlockBefore:
+			walk(n.lines)
+		case *BlockAfter:
+			walk(n.lines)
+		case *TrailingBlocks:
+			walk(n.lines)
+		case *BlockBetween:
+			walk(n.first)
+			walk(n.second)
+		}
+	}
+	walk(root)
+	return len(compounds)
+}
+
+// unfoldToTree clones a PossibleLines DAG into an explicitly unfolded tree with
+// no shared internal node pointers so memoized DAG operations can be compared
+// against a pure tree reference.
+func unfoldToTree(p PossibleLines) PossibleLines {
+	switch n := p.(type) {
+	case *Compound:
+		parts := make([]PossibleLines, len(n.possibilities))
+		for i, child := range n.possibilities {
+			parts[i] = unfoldToTree(child)
+		}
+		return newCompound(parts, n.numLetters)
+	case *BlockBefore:
+		return MakeBlockBefore(unfoldToTree(n.lines))
+	case *BlockAfter:
+		return MakeBlockAfter(unfoldToTree(n.lines))
+	case *TrailingBlocks:
+		return MakeTrailingBlocks(unfoldToTree(n.lines), n.trailing)
+	case *BlockBetween:
+		return MakeBlockBetween(unfoldToTree(n.first), unfoldToTree(n.second))
+	default:
+		return p
+	}
+}
+
+func sampleWordsByLen(maxLen int) (map[int][]string, map[int][]string) {
+	pref := make(map[int][]string, maxLen)
+	obsc := make(map[int][]string, maxLen)
+	for l := 3; l <= maxLen; l++ {
+		w1 := make([]byte, l)
+		w2 := make([]byte, l)
+		w3 := make([]byte, l)
+		for i := range l {
+			w1[i] = byte('a' + (i+l)%26)
+			w2[i] = byte('a' + (2*i+l+1)%26)
+			w3[i] = byte('a' + (3*i+l+2)%26)
+		}
+		pref[l] = []string{string(w1), string(w2)}
+		obsc[l] = []string{string(w3)}
+	}
+	return pref, obsc
+}
+
+func TestPossibleLines_DAGSharingPreserved(t *testing.T) {
+	const n = 15
+	pref, obsc := sampleWordsByLen(n)
+	dag := buildCanonicalSuffixDAG(n, 3, pref, obsc)
+
+	initialCompounds := countUniqueCompounds(dag)
+	if initialCompounds > n {
+		t.Fatalf("expected initial DAG to have <= %d unique Compound nodes, got %d", n, initialCompounds)
+	}
+
+	// RemoveWordOptions should preserve O(N) Compound nodes.
+	removed := dag.RemoveWordOptions([]string{pref[3][0], pref[5][1], obsc[4][0]})
+	if got := countUniqueCompounds(removed); got > initialCompounds {
+		t.Errorf("RemoveWordOptions unfolded DAG: got %d unique Compound nodes, want <= %d", got, initialCompounds)
+	}
+
+	// Filter at an interior position should preserve O(N) Compound nodes.
+	filtered := dag.Filter('a', 7)
+	if got := countUniqueCompounds(filtered); got > initialCompounds*2 {
+		t.Errorf("Filter unfolded DAG: got %d unique Compound nodes, want <= %d", got, initialCompounds*2)
+	}
+
+	// FilterAny at an interior position should preserve O(N) Compound nodes.
+	cs := DefaultCharSet()
+	cs.Add('a')
+	cs.Add('e')
+	cs.Add('i')
+	cs.Add(kBlocked)
+	filteredAny := dag.FilterAny(cs, 9)
+	if got := countUniqueCompounds(filteredAny); got > initialCompounds*2 {
+		t.Errorf("FilterAny unfolded DAG: got %d unique Compound nodes, want <= %d", got, initialCompounds*2)
+	}
+
+	// FilterMaxBlocks should stay bounded by O(N * maxBlocks), far below exponential tree size.
+	const maxBlocks = 4
+	filteredBlocks := dag.FilterMaxBlocks(maxBlocks)
+	maxExpected := initialCompounds * (maxBlocks + 1)
+	if got := countUniqueCompounds(filteredBlocks); got > maxExpected {
+		t.Errorf("FilterMaxBlocks unfolded DAG: got %d unique Compound nodes, want <= %d", got, maxExpected)
+	}
+
+	// Chained operations should still keep unique Compound counts tightly bounded.
+	chained := removed.FilterAny(cs, 11).FilterMaxBlocks(maxBlocks)
+	if got := countUniqueCompounds(chained); got > maxExpected*2 {
+		t.Errorf("chained operations unfolded DAG: got %d unique Compound nodes, want <= %d", got, maxExpected*2)
+	}
+}
+
+func TestPossibleLines_DAGMatchesUnfoldedTree(t *testing.T) {
+	assertEquivalent := func(t *testing.T, label string, dagPL, treePL PossibleLines, n int) {
+		t.Helper()
+		if dagPL.MaxPossibilities() != treePL.MaxPossibilities() {
+			t.Errorf("%s: MaxPossibilities mismatch: dag=%d tree=%d", label, dagPL.MaxPossibilities(), treePL.MaxPossibilities())
+		}
+		if dagPL.PrefPossibilities() != treePL.PrefPossibilities() {
+			t.Errorf("%s: PrefPossibilities mismatch: dag=%d tree=%d", label, dagPL.PrefPossibilities(), treePL.PrefPossibilities())
+		}
+		if dagPL.MinBlocks() != treePL.MinBlocks() {
+			t.Errorf("%s: MinBlocks mismatch: dag=%d tree=%d", label, dagPL.MinBlocks(), treePL.MinBlocks())
+		}
+		for idx := range n {
+			dagCS := DefaultCharSet()
+			treeCS := DefaultCharSet()
+			dagPL.CharsAt(dagCS, idx)
+			treePL.CharsAt(treeCS, idx)
+			if dagCS.Bits() != treeCS.Bits() {
+				t.Errorf("%s: CharsAt(%d) mismatch: dag=%027b tree=%027b", label, idx, dagCS.Bits(), treeCS.Bits())
+			}
+
+			var dagCnt, dagPref, treeCnt, treePref [27]int64
+			dagPL.CharCountsAt(&dagCnt, &dagPref, idx)
+			treePL.CharCountsAt(&treeCnt, &treePref, idx)
+			if dagCnt != treeCnt {
+				t.Errorf("%s: CharCountsAt(%d) counts mismatch: dag=%v tree=%v", label, idx, dagCnt, treeCnt)
+			}
+			if dagPref != treePref {
+				t.Errorf("%s: CharCountsAt(%d) prefCounts mismatch: dag=%v tree=%v", label, idx, dagPref, treePref)
+			}
+		}
+		dagLines := collectLines(dagPL)
+		treeLines := collectLines(treePL)
+		if diff := cmp.Diff(treeLines, dagLines); diff != "" {
+			t.Errorf("%s: Iterate mismatch (-tree +dag):\n%s", label, diff)
+		}
+	}
+
+	for _, n := range []int{8, 10} {
+		t.Run("N="+string(rune('0'+n/10))+string(rune('0'+n%10)), func(t *testing.T) {
+			pref, obsc := sampleWordsByLen(n)
+			dag := buildCanonicalSuffixDAG(n, 3, pref, obsc)
+			tree := unfoldToTree(dag)
+
+			assertEquivalent(t, "initial", dag, tree, n)
+
+			rmWords := []string{pref[3][0], obsc[4][0]}
+			assertEquivalent(t, "RemoveWordOptions", dag.RemoveWordOptions(rmWords), tree.RemoveWordOptions(rmWords), n)
+
+			assertEquivalent(t, "Filter(block)", dag.Filter(kBlocked, n/2), tree.Filter(kBlocked, n/2), n)
+			assertEquivalent(t, "Filter(letter)", dag.Filter(rune(pref[3][0][0]), 0), tree.Filter(rune(pref[3][0][0]), 0), n)
+
+			cs := DefaultCharSet()
+			cs.Add(rune(pref[3][0][0]))
+			cs.Add(rune(pref[4][1][1]))
+			cs.Add(kBlocked)
+			assertEquivalent(t, "FilterAny", dag.FilterAny(cs, n/2), tree.FilterAny(cs, n/2), n)
+
+			assertEquivalent(t, "FilterMaxBlocks(2)", dag.FilterMaxBlocks(2), tree.FilterMaxBlocks(2), n)
+			assertEquivalent(t, "FilterMaxBlocks(3)", dag.FilterMaxBlocks(3), tree.FilterMaxBlocks(3), n)
+		})
+	}
+}
+
+func TestWordRemover_MatchesRemoveWordOptions(t *testing.T) {
+	pref, obsc := sampleWordsByLen(10)
+	dag := buildCanonicalSuffixDAG(10, 3, pref, obsc)
+	cs := CharSetFromBits((1 << 0) | (1 << 1) | (1 << 5))
+	lineA := dag.FilterAny(&cs, 0)
+	lineB := dag.Filter(kBlocked, 4)
+
+	words := []string{pref[3][0], pref[4][0], obsc[5][0]}
+	remover := NewWordRemover(words)
+
+	gotA := remover.Remove(lineA)
+	wantA := lineA.RemoveWordOptions(words)
+	if diff := cmp.Diff(collectLines(wantA), collectLines(gotA)); diff != "" {
+		t.Errorf("WordRemover lineA mismatch (-want +got):\n%s", diff)
+	}
+
+	gotB := remover.Remove(lineB)
+	wantB := lineB.RemoveWordOptions(words)
+	if diff := cmp.Diff(collectLines(wantB), collectLines(gotB)); diff != "" {
+		t.Errorf("WordRemover lineB mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func BenchmarkPossibleLines_DAG15(b *testing.B) {
+	const n = 15
+	pref, obsc := sampleWordsByLen(n)
+	dag := buildCanonicalSuffixDAG(n, 3, pref, obsc)
+	rmWords := []string{pref[3][0], pref[5][1], obsc[4][0]}
+	cs := DefaultCharSet()
+	cs.Add('a')
+	cs.Add('e')
+	cs.Add('i')
+	cs.Add(kBlocked)
+
+	b.ReportAllocs()
+	b.Run("RemoveWordOptions", func(b *testing.B) {
+		for b.Loop() {
+			_ = dag.RemoveWordOptions(rmWords)
+		}
+	})
+	b.Run("Filter", func(b *testing.B) {
+		for b.Loop() {
+			_ = dag.Filter('a', 7)
+		}
+	})
+	b.Run("FilterAny", func(b *testing.B) {
+		for b.Loop() {
+			_ = dag.FilterAny(cs, 9)
+		}
+	})
+	b.Run("FilterMaxBlocks", func(b *testing.B) {
+		for b.Loop() {
+			_ = dag.FilterMaxBlocks(4)
+		}
+	})
+	b.Run("CharsAt", func(b *testing.B) {
+		for b.Loop() {
+			acc := DefaultCharSet()
+			dag.CharsAt(acc, 7)
+		}
+	})
+	b.Run("CharCountsAt", func(b *testing.B) {
+		var cnt, prefCnt [27]int64
+		for b.Loop() {
+			cnt = [27]int64{}
+			prefCnt = [27]int64{}
+			dag.CharCountsAt(&cnt, &prefCnt, 7)
+		}
+	})
+}

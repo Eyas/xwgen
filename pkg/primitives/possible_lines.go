@@ -103,6 +103,558 @@ func satMul(a, b int64) int64 {
 }
 
 // ============================================================================
+// Per-operation DAG memoization helpers
+// ============================================================================
+
+type nodeIndexKey struct {
+	index int
+	node  PossibleLines
+}
+
+type nodeBudgetKey struct {
+	maxBlocks int
+	node      PossibleLines
+}
+
+type charCountsResult struct {
+	counts     [27]int64
+	prefCounts [27]int64
+}
+
+const inlineMemoCap = 24
+
+type nodeEntry struct {
+	key PossibleLines
+	val PossibleLines
+}
+
+// nodeMemo is a stack-friendly per-operation memo table keyed by PossibleLines
+// pointer identity. It avoids heap allocations for typical DAGs (<= 24 unique
+// shared nodes) and spills seamlessly to a Go map for larger graphs.
+type nodeMemo struct {
+	n           int
+	useOverflow bool
+	entries     [inlineMemoCap]nodeEntry
+	overflow    map[PossibleLines]PossibleLines
+}
+
+func (m *nodeMemo) reset() {
+	if m.useOverflow {
+		clear(m.overflow)
+		m.useOverflow = false
+	}
+	if m.n > 0 {
+		clear(m.entries[:m.n])
+		m.n = 0
+	}
+}
+
+func (m *nodeMemo) get(key PossibleLines) (PossibleLines, bool) {
+	if m.useOverflow {
+		v, ok := m.overflow[key]
+		return v, ok
+	}
+	for i := range m.n {
+		if m.entries[i].key == key {
+			return m.entries[i].val, true
+		}
+	}
+	return nil, false
+}
+
+func (m *nodeMemo) put(key, val PossibleLines) {
+	if m.useOverflow {
+		m.overflow[key] = val
+		return
+	}
+	if m.n < len(m.entries) {
+		m.entries[m.n] = nodeEntry{key: key, val: val}
+		m.n++
+		return
+	}
+	if m.overflow == nil {
+		m.overflow = make(map[PossibleLines]PossibleLines, inlineMemoCap*2)
+	}
+	for i := range m.n {
+		m.overflow[m.entries[i].key] = m.entries[i].val
+	}
+	m.overflow[key] = val
+	m.useOverflow = true
+}
+
+type nodeIndexEntry struct {
+	key nodeIndexKey
+	val PossibleLines
+}
+
+type nodeIndexMemo struct {
+	n           int
+	useOverflow bool
+	entries     [inlineMemoCap]nodeIndexEntry
+	overflow    map[nodeIndexKey]PossibleLines
+}
+
+func (m *nodeIndexMemo) reset() {
+	if m.useOverflow {
+		clear(m.overflow)
+		m.useOverflow = false
+	}
+	if m.n > 0 {
+		clear(m.entries[:m.n])
+		m.n = 0
+	}
+}
+
+func (m *nodeIndexMemo) get(key nodeIndexKey) (PossibleLines, bool) {
+	if m.useOverflow {
+		v, ok := m.overflow[key]
+		return v, ok
+	}
+	for i := range m.n {
+		if m.entries[i].key.index == key.index && m.entries[i].key.node == key.node {
+			return m.entries[i].val, true
+		}
+	}
+	return nil, false
+}
+
+func (m *nodeIndexMemo) put(key nodeIndexKey, val PossibleLines) {
+	if m.useOverflow {
+		m.overflow[key] = val
+		return
+	}
+	if m.n < len(m.entries) {
+		m.entries[m.n] = nodeIndexEntry{key: key, val: val}
+		m.n++
+		return
+	}
+	if m.overflow == nil {
+		m.overflow = make(map[nodeIndexKey]PossibleLines, inlineMemoCap*2)
+	}
+	for i := range m.n {
+		m.overflow[m.entries[i].key] = m.entries[i].val
+	}
+	m.overflow[key] = val
+	m.useOverflow = true
+}
+
+type nodeBudgetEntry struct {
+	key nodeBudgetKey
+	val PossibleLines
+}
+
+type nodeBudgetMemo struct {
+	n           int
+	useOverflow bool
+	entries     [inlineMemoCap]nodeBudgetEntry
+	overflow    map[nodeBudgetKey]PossibleLines
+}
+
+func (m *nodeBudgetMemo) reset() {
+	if m.useOverflow {
+		clear(m.overflow)
+		m.useOverflow = false
+	}
+	if m.n > 0 {
+		clear(m.entries[:m.n])
+		m.n = 0
+	}
+}
+
+func (m *nodeBudgetMemo) get(key nodeBudgetKey) (PossibleLines, bool) {
+	if m.useOverflow {
+		v, ok := m.overflow[key]
+		return v, ok
+	}
+	for i := range m.n {
+		if m.entries[i].key.maxBlocks == key.maxBlocks && m.entries[i].key.node == key.node {
+			return m.entries[i].val, true
+		}
+	}
+	return nil, false
+}
+
+func (m *nodeBudgetMemo) put(key nodeBudgetKey, val PossibleLines) {
+	if m.useOverflow {
+		m.overflow[key] = val
+		return
+	}
+	if m.n < len(m.entries) {
+		m.entries[m.n] = nodeBudgetEntry{key: key, val: val}
+		m.n++
+		return
+	}
+	if m.overflow == nil {
+		m.overflow = make(map[nodeBudgetKey]PossibleLines, inlineMemoCap*2)
+	}
+	for i := range m.n {
+		m.overflow[m.entries[i].key] = m.entries[i].val
+	}
+	m.overflow[key] = val
+	m.useOverflow = true
+}
+
+type nodeIndexVisited struct {
+	n           int
+	useOverflow bool
+	entries     [inlineMemoCap]nodeIndexKey
+	overflow    map[nodeIndexKey]struct{}
+}
+
+func (v *nodeIndexVisited) reset() {
+	if v.useOverflow {
+		clear(v.overflow)
+		v.useOverflow = false
+	}
+	if v.n > 0 {
+		clear(v.entries[:v.n])
+		v.n = 0
+	}
+}
+
+func (v *nodeIndexVisited) seenOrAdd(key nodeIndexKey) bool {
+	if v.useOverflow {
+		if _, ok := v.overflow[key]; ok {
+			return true
+		}
+		v.overflow[key] = struct{}{}
+		return false
+	}
+	for i := range v.n {
+		if v.entries[i].index == key.index && v.entries[i].node == key.node {
+			return true
+		}
+	}
+	if v.n < len(v.entries) {
+		v.entries[v.n] = key
+		v.n++
+		return false
+	}
+	if v.overflow == nil {
+		v.overflow = make(map[nodeIndexKey]struct{}, inlineMemoCap*2)
+	}
+	for i := range v.n {
+		v.overflow[v.entries[i]] = struct{}{}
+	}
+	v.overflow[key] = struct{}{}
+	v.useOverflow = true
+	return false
+}
+
+func isLeaf(p PossibleLines) bool {
+	switch p.(type) {
+	case *Impossible, *Definite, *Words:
+		return true
+	default:
+		return false
+	}
+}
+
+func isLeafOrCompound(p PossibleLines) bool {
+	switch p.(type) {
+	case *Impossible, *Definite, *Words, *Compound:
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldMemoBlockBetween(b *BlockBetween) bool {
+	return !isLeafOrCompound(b.first) || !isLeafOrCompound(b.second)
+}
+
+func addCharCounts(counts, prefCounts *[27]int64, res *charCountsResult) {
+	if res == nil {
+		return
+	}
+	for i := range 27 {
+		if res.counts[i] > 0 {
+			counts[i] = satAdd(counts[i], res.counts[i])
+		}
+		if res.prefCounts[i] > 0 {
+			prefCounts[i] = satAdd(prefCounts[i], res.prefCounts[i])
+		}
+	}
+}
+
+func removeWordOptionsMemo(p PossibleLines, words []string, memo *nodeMemo) PossibleLines {
+	switch n := p.(type) {
+	case *Compound:
+		return n.removeWordOptionsMemo(words, memo)
+	case *BlockBetween:
+		return n.removeWordOptionsMemo(words, memo)
+	case *BlockBefore:
+		return n.removeWordOptionsMemo(words, memo)
+	case *TrailingBlocks:
+		return n.removeWordOptionsMemo(words, memo)
+	case *BlockAfter:
+		return n.removeWordOptionsMemo(words, memo)
+	case *Words:
+		return n.removeWordOptionsMemo(words, memo)
+	case *Definite:
+		return n.RemoveWordOptions(words)
+	case *Impossible:
+		return n
+	default:
+		return p.RemoveWordOptions(words)
+	}
+}
+
+func filterMemo(p PossibleLines, constraint rune, index int, memo *nodeIndexMemo) PossibleLines {
+	switch n := p.(type) {
+	case *Compound:
+		return n.filterMemo(constraint, index, memo)
+	case *BlockBetween:
+		return n.filterMemo(constraint, index, memo)
+	case *BlockBefore:
+		return n.filterMemo(constraint, index, memo)
+	case *TrailingBlocks:
+		return n.filterMemo(constraint, index, memo)
+	case *BlockAfter:
+		return n.filterMemo(constraint, index, memo)
+	case *Words:
+		return n.filterMemo(constraint, index, memo)
+	case *Definite:
+		return n.Filter(constraint, index)
+	case *Impossible:
+		return n
+	default:
+		return p.Filter(constraint, index)
+	}
+}
+
+func filterAnyMemo(p PossibleLines, constraint *CharSet, index int, memo *nodeIndexMemo) PossibleLines {
+	switch n := p.(type) {
+	case *Compound:
+		return n.filterAnyMemo(constraint, index, memo)
+	case *BlockBetween:
+		return n.filterAnyMemo(constraint, index, memo)
+	case *BlockBefore:
+		return n.filterAnyMemo(constraint, index, memo)
+	case *TrailingBlocks:
+		return n.filterAnyMemo(constraint, index, memo)
+	case *BlockAfter:
+		return n.filterAnyMemo(constraint, index, memo)
+	case *Words:
+		return n.filterAnyMemo(constraint, index, memo)
+	case *Definite:
+		return n.FilterAny(constraint, index)
+	case *Impossible:
+		return n
+	default:
+		return p.FilterAny(constraint, index)
+	}
+}
+
+func filterMaxBlocksMemo(p PossibleLines, maxBlocks int, memo *nodeBudgetMemo) PossibleLines {
+	switch n := p.(type) {
+	case *Compound:
+		return n.filterMaxBlocksMemo(maxBlocks, memo)
+	case *BlockBetween:
+		return n.filterMaxBlocksMemo(maxBlocks, memo)
+	case *BlockBefore:
+		return n.filterMaxBlocksMemo(maxBlocks, memo)
+	case *TrailingBlocks:
+		return n.filterMaxBlocksMemo(maxBlocks, memo)
+	case *BlockAfter:
+		return n.filterMaxBlocksMemo(maxBlocks, memo)
+	case *Words:
+		return n.FilterMaxBlocks(maxBlocks)
+	case *Definite:
+		return n.FilterMaxBlocks(maxBlocks)
+	case *Impossible:
+		return n
+	default:
+		return p.FilterMaxBlocks(maxBlocks)
+	}
+}
+
+func charsAtMemo(p PossibleLines, accumulate *CharSet, index int, visited *nodeIndexVisited) {
+	switch n := p.(type) {
+	case *Compound:
+		n.charsAtMemo(accumulate, index, visited)
+	case *BlockBetween:
+		n.charsAtMemo(accumulate, index, visited)
+	case *BlockBefore:
+		n.charsAtMemo(accumulate, index, visited)
+	case *TrailingBlocks:
+		n.charsAtMemo(accumulate, index, visited)
+	case *BlockAfter:
+		n.charsAtMemo(accumulate, index, visited)
+	case *Words:
+		n.charsAtMemo(accumulate, index, visited)
+	case *Definite:
+		n.CharsAt(accumulate, index)
+	case *Impossible:
+		return
+	default:
+		p.CharsAt(accumulate, index)
+	}
+}
+
+func charCountsAtMemo(p PossibleLines, index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	switch n := p.(type) {
+	case *Compound:
+		return n.charCountsAtMemo(index, memo)
+	case *BlockBetween:
+		return n.charCountsAtMemo(index, memo)
+	case *BlockBefore:
+		return n.charCountsAtMemo(index, memo)
+	case *TrailingBlocks:
+		return n.charCountsAtMemo(index, memo)
+	case *BlockAfter:
+		return n.charCountsAtMemo(index, memo)
+	case *Words:
+		return n.charCountsAtMemo(index, memo)
+	case *Definite:
+		return n.charCountsAtMemo(index, memo)
+	case *Impossible:
+		return nil
+	default:
+		res := new(charCountsResult)
+		p.CharCountsAt(&res.counts, &res.prefCounts, index)
+		return res
+	}
+}
+
+// WordRemover shares a single pointer-keyed memo table when applying
+// RemoveWordOptions with the same excluded word list across multiple
+// PossibleLines values that share sub-DAG nodes.
+type WordRemover struct {
+	words []string
+	memo  nodeMemo
+}
+
+// NewWordRemover creates a WordRemover for the given excluded words.
+func NewWordRemover(words []string) WordRemover {
+	return WordRemover{words: words}
+}
+
+// Reset reinitializes the WordRemover for a new excluded word list while
+// retaining its internal memo storage to avoid repeated allocations.
+func (r *WordRemover) Reset(words []string) {
+	r.words = words
+	r.memo.reset()
+}
+
+// Remove removes the configured words from pl, reusing cached results for any
+// shared DAG nodes previously processed by this WordRemover.
+func (r *WordRemover) Remove(pl PossibleLines) PossibleLines {
+	if len(r.words) == 0 {
+		return pl
+	}
+	return removeWordOptionsMemo(pl, r.words, &r.memo)
+}
+
+// LineOps holds reusable per-solver memo tables for PossibleLines traversals.
+// It is NOT safe for concurrent use; callers should create one per search/request
+// so memo storage is reused across operations without any global state.
+type LineOps struct {
+	indexMemo   nodeIndexMemo
+	budgetMemo  nodeBudgetMemo
+	visited     nodeIndexVisited
+	countsMemo  map[nodeIndexKey]*charCountsResult
+	wordRemover WordRemover
+}
+
+// Filter applies pl.Filter(constraint, index) using LineOps's reusable memo table.
+func (o *LineOps) Filter(pl PossibleLines, constraint rune, index int) PossibleLines {
+	if isLeaf(pl) {
+		return pl.Filter(constraint, index)
+	}
+	o.indexMemo.reset()
+	return filterMemo(pl, constraint, index, &o.indexMemo)
+}
+
+// FilterAny applies pl.FilterAny(constraint, index) using LineOps's reusable memo table.
+func (o *LineOps) FilterAny(pl PossibleLines, constraint *CharSet, index int) PossibleLines {
+	if constraint.IsFull() || isLeaf(pl) {
+		return pl.FilterAny(constraint, index)
+	}
+	o.indexMemo.reset()
+	return filterAnyMemo(pl, constraint, index, &o.indexMemo)
+}
+
+// FilterMaxBlocks applies pl.FilterMaxBlocks(maxBlocks) using LineOps's reusable memo table.
+func (o *LineOps) FilterMaxBlocks(pl PossibleLines, maxBlocks int) PossibleLines {
+	if isLeaf(pl) || maxBlocks < pl.MinBlocks() {
+		return pl.FilterMaxBlocks(maxBlocks)
+	}
+	o.budgetMemo.reset()
+	return filterMaxBlocksMemo(pl, maxBlocks, &o.budgetMemo)
+}
+
+// CharsAt applies pl.CharsAt(accumulate, index) using LineOps's reusable visited table.
+func (o *LineOps) CharsAt(pl PossibleLines, accumulate *CharSet, index int) {
+	if accumulate.IsFull() {
+		return
+	}
+	if isLeaf(pl) {
+		pl.CharsAt(accumulate, index)
+		return
+	}
+	if c, ok := pl.(*Compound); ok {
+		start := 0
+		for start < len(c.possibilities) {
+			if accumulate.IsFull() {
+				return
+			}
+			switch n := c.possibilities[start].(type) {
+			case *Impossible:
+				start++
+				continue
+			case *Definite:
+				n.CharsAt(accumulate, index)
+				start++
+				continue
+			case *Words:
+				n.CharsAt(accumulate, index)
+				start++
+				continue
+			}
+			break
+		}
+		if start >= len(c.possibilities) || accumulate.IsFull() {
+			return
+		}
+		o.visited.reset()
+		for _, p := range c.possibilities[start:] {
+			if accumulate.IsFull() {
+				return
+			}
+			charsAtMemo(p, accumulate, index, &o.visited)
+		}
+		return
+	}
+	o.visited.reset()
+	charsAtMemo(pl, accumulate, index, &o.visited)
+}
+
+// CharCountsAt applies pl.CharCountsAt(counts, prefCounts, index) using LineOps's reusable memo map.
+func (o *LineOps) CharCountsAt(pl PossibleLines, counts, prefCounts *[27]int64, index int) {
+	if isLeaf(pl) {
+		pl.CharCountsAt(counts, prefCounts, index)
+		return
+	}
+	if o.countsMemo == nil {
+		o.countsMemo = make(map[nodeIndexKey]*charCountsResult, 32)
+	} else {
+		clear(o.countsMemo)
+	}
+	addCharCounts(counts, prefCounts, charCountsAtMemo(pl, index, o.countsMemo))
+}
+
+// ResetWordRemover prepares the shared WordRemover for a batch of RemoveWordOptions calls.
+func (o *LineOps) ResetWordRemover(words []string) {
+	o.wordRemover.Reset(words)
+}
+
+// RemoveWordOptions removes the words configured by ResetWordRemover from pl.
+func (o *LineOps) RemoveWordOptions(pl PossibleLines) PossibleLines {
+	return o.wordRemover.Remove(pl)
+}
+
+// ============================================================================
 // Impossible
 // ============================================================================
 
@@ -842,6 +1394,75 @@ func (w *Words) String() string {
 	return fmt.Sprintf("Words(%d: pref=%v, obsc=%v)", w.count, pref, obsc)
 }
 
+func (w *Words) removeWordOptionsMemo(words []string, memo *nodeMemo) PossibleLines {
+	wl := w.bucket.wordLen
+	matchLen := false
+	for _, rem := range words {
+		if len(rem) == wl {
+			matchLen = true
+			break
+		}
+	}
+	if !matchLen {
+		return w
+	}
+	if res, ok := memo.get(w); ok {
+		return res
+	}
+	res := w.RemoveWordOptions(words)
+	memo.put(w, res)
+	return res
+}
+
+func (w *Words) filterMemo(constraint rune, index int, memo *nodeIndexMemo) PossibleLines {
+	if w.count <= 32 {
+		return w.Filter(constraint, index)
+	}
+	key := nodeIndexKey{index: index, node: w}
+	if res, ok := memo.get(key); ok {
+		return res
+	}
+	res := w.Filter(constraint, index)
+	memo.put(key, res)
+	return res
+}
+
+func (w *Words) filterAnyMemo(constraint *CharSet, index int, memo *nodeIndexMemo) PossibleLines {
+	if w.count <= 32 {
+		return w.FilterAny(constraint, index)
+	}
+	key := nodeIndexKey{index: index, node: w}
+	if res, ok := memo.get(key); ok {
+		return res
+	}
+	res := w.FilterAny(constraint, index)
+	memo.put(key, res)
+	return res
+}
+
+func (w *Words) charsAtMemo(accumulate *CharSet, index int, visited *nodeIndexVisited) {
+	if accumulate.IsFull() {
+		return
+	}
+	if w.count > 32 {
+		if visited.seenOrAdd(nodeIndexKey{index: index, node: w}) {
+			return
+		}
+	}
+	w.CharsAt(accumulate, index)
+}
+
+func (w *Words) charCountsAtMemo(index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	key := nodeIndexKey{index: index, node: w}
+	if res, ok := memo[key]; ok {
+		return res
+	}
+	res := new(charCountsResult)
+	w.CharCountsAt(&res.counts, &res.prefCounts, index)
+	memo[key] = res
+	return res
+}
+
 // ============================================================================
 // BlockBefore
 // ============================================================================
@@ -879,7 +1500,18 @@ func (b *BlockBefore) FilterMaxBlocks(maxBlocks int) PossibleLines {
 	if maxBlocks < b.minBlocks {
 		return MakeImpossible(b.NumLetters())
 	}
-	return b.build(b.lines.FilterMaxBlocks(maxBlocks - 1))
+	if isLeaf(b.lines) {
+		return b.build(b.lines.FilterMaxBlocks(maxBlocks - 1))
+	}
+	var memo nodeBudgetMemo
+	return b.filterMaxBlocksMemo(maxBlocks, &memo)
+}
+
+func (b *BlockBefore) filterMaxBlocksMemo(maxBlocks int, memo *nodeBudgetMemo) PossibleLines {
+	if maxBlocks < b.minBlocks {
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(filterMaxBlocksMemo(b.lines, maxBlocks-1, memo))
 }
 
 func (b *BlockBefore) CharsAt(accumulate *CharSet, index int) {
@@ -888,9 +1520,25 @@ func (b *BlockBefore) CharsAt(accumulate *CharSet, index int) {
 	}
 	if index == 0 {
 		accumulate.bits |= blockBit
-	} else {
-		b.lines.CharsAt(accumulate, index-1)
+		return
 	}
+	if isLeaf(b.lines) {
+		b.lines.CharsAt(accumulate, index-1)
+		return
+	}
+	var visited nodeIndexVisited
+	b.charsAtMemo(accumulate, index, &visited)
+}
+
+func (b *BlockBefore) charsAtMemo(accumulate *CharSet, index int, visited *nodeIndexVisited) {
+	if accumulate.IsFull() {
+		return
+	}
+	if index == 0 {
+		accumulate.bits |= blockBit
+		return
+	}
+	charsAtMemo(b.lines, accumulate, index-1, visited)
 }
 
 func (b *BlockBefore) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
@@ -899,7 +1547,22 @@ func (b *BlockBefore) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, ind
 		prefCounts[0] = satAdd(prefCounts[0], b.lines.PrefPossibilities())
 		return
 	}
-	b.lines.CharCountsAt(counts, prefCounts, index-1)
+	if isLeaf(b.lines) {
+		b.lines.CharCountsAt(counts, prefCounts, index-1)
+		return
+	}
+	memo := make(map[nodeIndexKey]*charCountsResult)
+	addCharCounts(counts, prefCounts, b.charCountsAtMemo(index, memo))
+}
+
+func (b *BlockBefore) charCountsAtMemo(index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	if index == 0 {
+		res := new(charCountsResult)
+		res.counts[0] = b.lines.MaxPossibilities()
+		res.prefCounts[0] = b.lines.PrefPossibilities()
+		return res
+	}
+	return charCountsAtMemo(b.lines, index-1, memo)
 }
 
 func (b *BlockBefore) DefinitelyBlockedAt(index int) bool {
@@ -923,7 +1586,24 @@ func (b *BlockBefore) FilterAny(constraint *CharSet, index int) PossibleLines {
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-	return b.build(b.lines.FilterAny(constraint, index-1))
+	if isLeaf(b.lines) {
+		return b.build(b.lines.FilterAny(constraint, index-1))
+	}
+	var memo nodeIndexMemo
+	return b.filterAnyMemo(constraint, index, &memo)
+}
+
+func (b *BlockBefore) filterAnyMemo(constraint *CharSet, index int, memo *nodeIndexMemo) PossibleLines {
+	if constraint.IsFull() {
+		return b
+	}
+	if index == 0 {
+		if constraint.HasBlock() {
+			return b
+		}
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(filterAnyMemo(b.lines, constraint, index-1, memo))
 }
 
 func (b *BlockBefore) Filter(constraint rune, index int) PossibleLines {
@@ -933,11 +1613,36 @@ func (b *BlockBefore) Filter(constraint rune, index int) PossibleLines {
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-	return b.build(b.lines.Filter(constraint, index-1))
+	if isLeaf(b.lines) {
+		return b.build(b.lines.Filter(constraint, index-1))
+	}
+	var memo nodeIndexMemo
+	return b.filterMemo(constraint, index, &memo)
+}
+
+func (b *BlockBefore) filterMemo(constraint rune, index int, memo *nodeIndexMemo) PossibleLines {
+	if index == 0 {
+		if constraint == kBlocked {
+			return b
+		}
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(filterMemo(b.lines, constraint, index-1, memo))
 }
 
 func (b *BlockBefore) RemoveWordOptions(words []string) PossibleLines {
-	return b.build(b.lines.RemoveWordOptions(words))
+	if len(words) == 0 {
+		return b
+	}
+	if isLeaf(b.lines) {
+		return b.build(b.lines.RemoveWordOptions(words))
+	}
+	var memo nodeMemo
+	return b.removeWordOptionsMemo(words, &memo)
+}
+
+func (b *BlockBefore) removeWordOptionsMemo(words []string, memo *nodeMemo) PossibleLines {
+	return b.build(removeWordOptionsMemo(b.lines, words, memo))
 }
 
 func (b *BlockBefore) FirstOrNull() *ConcreteLine {
@@ -1013,7 +1718,18 @@ func (b *BlockAfter) FilterMaxBlocks(maxBlocks int) PossibleLines {
 	if maxBlocks < b.minBlocks {
 		return MakeImpossible(b.NumLetters())
 	}
-	return b.build(b.lines.FilterMaxBlocks(maxBlocks - 1))
+	if isLeaf(b.lines) {
+		return b.build(b.lines.FilterMaxBlocks(maxBlocks - 1))
+	}
+	var memo nodeBudgetMemo
+	return b.filterMaxBlocksMemo(maxBlocks, &memo)
+}
+
+func (b *BlockAfter) filterMaxBlocksMemo(maxBlocks int, memo *nodeBudgetMemo) PossibleLines {
+	if maxBlocks < b.minBlocks {
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(filterMaxBlocksMemo(b.lines, maxBlocks-1, memo))
 }
 
 func (b *BlockAfter) CharsAt(accumulate *CharSet, index int) {
@@ -1022,9 +1738,25 @@ func (b *BlockAfter) CharsAt(accumulate *CharSet, index int) {
 	}
 	if index == b.lines.NumLetters() {
 		accumulate.bits |= blockBit
-	} else {
-		b.lines.CharsAt(accumulate, index)
+		return
 	}
+	if isLeaf(b.lines) {
+		b.lines.CharsAt(accumulate, index)
+		return
+	}
+	var visited nodeIndexVisited
+	b.charsAtMemo(accumulate, index, &visited)
+}
+
+func (b *BlockAfter) charsAtMemo(accumulate *CharSet, index int, visited *nodeIndexVisited) {
+	if accumulate.IsFull() {
+		return
+	}
+	if index == b.lines.NumLetters() {
+		accumulate.bits |= blockBit
+		return
+	}
+	charsAtMemo(b.lines, accumulate, index, visited)
 }
 
 func (b *BlockAfter) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
@@ -1033,7 +1765,22 @@ func (b *BlockAfter) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, inde
 		prefCounts[0] = satAdd(prefCounts[0], b.lines.PrefPossibilities())
 		return
 	}
-	b.lines.CharCountsAt(counts, prefCounts, index)
+	if isLeaf(b.lines) {
+		b.lines.CharCountsAt(counts, prefCounts, index)
+		return
+	}
+	memo := make(map[nodeIndexKey]*charCountsResult)
+	addCharCounts(counts, prefCounts, b.charCountsAtMemo(index, memo))
+}
+
+func (b *BlockAfter) charCountsAtMemo(index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	if index == b.lines.NumLetters() {
+		res := new(charCountsResult)
+		res.counts[0] = b.lines.MaxPossibilities()
+		res.prefCounts[0] = b.lines.PrefPossibilities()
+		return res
+	}
+	return charCountsAtMemo(b.lines, index, memo)
 }
 
 func (b *BlockAfter) DefinitelyBlockedAt(index int) bool {
@@ -1057,7 +1804,24 @@ func (b *BlockAfter) FilterAny(constraint *CharSet, index int) PossibleLines {
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-	return b.build(b.lines.FilterAny(constraint, index))
+	if isLeaf(b.lines) {
+		return b.build(b.lines.FilterAny(constraint, index))
+	}
+	var memo nodeIndexMemo
+	return b.filterAnyMemo(constraint, index, &memo)
+}
+
+func (b *BlockAfter) filterAnyMemo(constraint *CharSet, index int, memo *nodeIndexMemo) PossibleLines {
+	if constraint.IsFull() {
+		return b
+	}
+	if index == b.lines.NumLetters() {
+		if constraint.HasBlock() {
+			return b
+		}
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(filterAnyMemo(b.lines, constraint, index, memo))
 }
 
 func (b *BlockAfter) Filter(constraint rune, index int) PossibleLines {
@@ -1067,11 +1831,36 @@ func (b *BlockAfter) Filter(constraint rune, index int) PossibleLines {
 		}
 		return MakeImpossible(b.NumLetters())
 	}
-	return b.build(b.lines.Filter(constraint, index))
+	if isLeaf(b.lines) {
+		return b.build(b.lines.Filter(constraint, index))
+	}
+	var memo nodeIndexMemo
+	return b.filterMemo(constraint, index, &memo)
+}
+
+func (b *BlockAfter) filterMemo(constraint rune, index int, memo *nodeIndexMemo) PossibleLines {
+	if index == b.lines.NumLetters() {
+		if constraint == kBlocked {
+			return b
+		}
+		return MakeImpossible(b.NumLetters())
+	}
+	return b.build(filterMemo(b.lines, constraint, index, memo))
 }
 
 func (b *BlockAfter) RemoveWordOptions(words []string) PossibleLines {
-	return b.build(b.lines.RemoveWordOptions(words))
+	if len(words) == 0 {
+		return b
+	}
+	if isLeaf(b.lines) {
+		return b.build(b.lines.RemoveWordOptions(words))
+	}
+	var memo nodeMemo
+	return b.removeWordOptionsMemo(words, &memo)
+}
+
+func (b *BlockAfter) removeWordOptionsMemo(words []string, memo *nodeMemo) PossibleLines {
+	return b.build(removeWordOptionsMemo(b.lines, words, memo))
 }
 
 func (b *BlockAfter) FirstOrNull() *ConcreteLine {
@@ -1159,7 +1948,18 @@ func (t *TrailingBlocks) FilterMaxBlocks(maxBlocks int) PossibleLines {
 	if maxBlocks < t.minBlocks {
 		return MakeImpossible(t.NumLetters())
 	}
-	return t.build(t.lines.FilterMaxBlocks(maxBlocks - t.trailing))
+	if isLeaf(t.lines) {
+		return t.build(t.lines.FilterMaxBlocks(maxBlocks - t.trailing))
+	}
+	var memo nodeBudgetMemo
+	return t.filterMaxBlocksMemo(maxBlocks, &memo)
+}
+
+func (t *TrailingBlocks) filterMaxBlocksMemo(maxBlocks int, memo *nodeBudgetMemo) PossibleLines {
+	if maxBlocks < t.minBlocks {
+		return MakeImpossible(t.NumLetters())
+	}
+	return t.build(filterMaxBlocksMemo(t.lines, maxBlocks-t.trailing, memo))
 }
 
 func (t *TrailingBlocks) CharsAt(accumulate *CharSet, index int) {
@@ -1170,7 +1970,23 @@ func (t *TrailingBlocks) CharsAt(accumulate *CharSet, index int) {
 		accumulate.bits |= blockBit
 		return
 	}
-	t.lines.CharsAt(accumulate, index)
+	if isLeaf(t.lines) {
+		t.lines.CharsAt(accumulate, index)
+		return
+	}
+	var visited nodeIndexVisited
+	t.charsAtMemo(accumulate, index, &visited)
+}
+
+func (t *TrailingBlocks) charsAtMemo(accumulate *CharSet, index int, visited *nodeIndexVisited) {
+	if accumulate.IsFull() {
+		return
+	}
+	if index >= t.lines.NumLetters() {
+		accumulate.bits |= blockBit
+		return
+	}
+	charsAtMemo(t.lines, accumulate, index, visited)
 }
 
 func (t *TrailingBlocks) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
@@ -1179,7 +1995,22 @@ func (t *TrailingBlocks) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, 
 		prefCounts[0] = satAdd(prefCounts[0], t.lines.PrefPossibilities())
 		return
 	}
-	t.lines.CharCountsAt(counts, prefCounts, index)
+	if isLeaf(t.lines) {
+		t.lines.CharCountsAt(counts, prefCounts, index)
+		return
+	}
+	memo := make(map[nodeIndexKey]*charCountsResult)
+	addCharCounts(counts, prefCounts, t.charCountsAtMemo(index, memo))
+}
+
+func (t *TrailingBlocks) charCountsAtMemo(index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	if index >= t.lines.NumLetters() {
+		res := new(charCountsResult)
+		res.counts[0] = t.lines.MaxPossibilities()
+		res.prefCounts[0] = t.lines.PrefPossibilities()
+		return res
+	}
+	return charCountsAtMemo(t.lines, index, memo)
 }
 
 func (t *TrailingBlocks) DefinitelyBlockedAt(index int) bool {
@@ -1203,7 +2034,24 @@ func (t *TrailingBlocks) FilterAny(constraint *CharSet, index int) PossibleLines
 		}
 		return MakeImpossible(t.NumLetters())
 	}
-	return t.build(t.lines.FilterAny(constraint, index))
+	if isLeaf(t.lines) {
+		return t.build(t.lines.FilterAny(constraint, index))
+	}
+	var memo nodeIndexMemo
+	return t.filterAnyMemo(constraint, index, &memo)
+}
+
+func (t *TrailingBlocks) filterAnyMemo(constraint *CharSet, index int, memo *nodeIndexMemo) PossibleLines {
+	if constraint.IsFull() {
+		return t
+	}
+	if index >= t.lines.NumLetters() {
+		if constraint.HasBlock() {
+			return t
+		}
+		return MakeImpossible(t.NumLetters())
+	}
+	return t.build(filterAnyMemo(t.lines, constraint, index, memo))
 }
 
 func (t *TrailingBlocks) Filter(constraint rune, index int) PossibleLines {
@@ -1213,11 +2061,36 @@ func (t *TrailingBlocks) Filter(constraint rune, index int) PossibleLines {
 		}
 		return MakeImpossible(t.NumLetters())
 	}
-	return t.build(t.lines.Filter(constraint, index))
+	if isLeaf(t.lines) {
+		return t.build(t.lines.Filter(constraint, index))
+	}
+	var memo nodeIndexMemo
+	return t.filterMemo(constraint, index, &memo)
+}
+
+func (t *TrailingBlocks) filterMemo(constraint rune, index int, memo *nodeIndexMemo) PossibleLines {
+	if index >= t.lines.NumLetters() {
+		if constraint == kBlocked {
+			return t
+		}
+		return MakeImpossible(t.NumLetters())
+	}
+	return t.build(filterMemo(t.lines, constraint, index, memo))
 }
 
 func (t *TrailingBlocks) RemoveWordOptions(words []string) PossibleLines {
-	return t.build(t.lines.RemoveWordOptions(words))
+	if len(words) == 0 {
+		return t
+	}
+	if isLeaf(t.lines) {
+		return t.build(t.lines.RemoveWordOptions(words))
+	}
+	var memo nodeMemo
+	return t.removeWordOptionsMemo(words, &memo)
+}
+
+func (t *TrailingBlocks) removeWordOptionsMemo(words []string, memo *nodeMemo) PossibleLines {
+	return t.build(removeWordOptionsMemo(t.lines, words, memo))
 }
 
 func (t *TrailingBlocks) FirstOrNull() *ConcreteLine {
@@ -1312,10 +2185,45 @@ func (b *BlockBetween) FilterMaxBlocks(maxBlocks int) PossibleLines {
 	if maxBlocks < b.minBlocks {
 		return MakeImpossible(b.NumLetters())
 	}
+	if isLeaf(b.first) && isLeaf(b.second) {
+		rem := maxBlocks - 1
+		m1 := b.first.MinBlocks()
+		m2 := b.second.MinBlocks()
+		return b.build(b.first.FilterMaxBlocks(rem-m2), b.second.FilterMaxBlocks(rem-m1))
+	}
+	var memo nodeBudgetMemo
+	return b.filterMaxBlocksMemo(maxBlocks, &memo)
+}
+
+func (b *BlockBetween) filterMaxBlocksMemo(maxBlocks int, memo *nodeBudgetMemo) PossibleLines {
+	if maxBlocks < b.minBlocks {
+		return MakeImpossible(b.NumLetters())
+	}
+	cache := shouldMemoBlockBetween(b)
+	var key nodeBudgetKey
+	if cache {
+		key = nodeBudgetKey{maxBlocks: maxBlocks, node: b}
+		if res, ok := memo.get(key); ok {
+			return res
+		}
+	}
 	rem := maxBlocks - 1
 	m1 := b.first.MinBlocks()
 	m2 := b.second.MinBlocks()
-	return b.build(b.first.FilterMaxBlocks(rem-m2), b.second.FilterMaxBlocks(rem-m1))
+	f := filterMaxBlocksMemo(b.first, rem-m2, memo)
+	if isImpossible(f) {
+		res := MakeImpossible(b.NumLetters())
+		if cache {
+			memo.put(key, res)
+		}
+		return res
+	}
+	s := filterMaxBlocksMemo(b.second, rem-m1, memo)
+	res := b.build(f, s)
+	if cache {
+		memo.put(key, res)
+	}
+	return res
 }
 
 func (b *BlockBetween) CharsAt(accumulate *CharSet, index int) {
@@ -1325,10 +2233,39 @@ func (b *BlockBetween) CharsAt(accumulate *CharSet, index int) {
 	fl := b.first.NumLetters()
 	if index == fl {
 		accumulate.bits |= blockBit
-	} else if index < fl {
-		b.first.CharsAt(accumulate, index)
-	} else {
+		return
+	}
+	if index < fl {
+		if isLeaf(b.first) {
+			b.first.CharsAt(accumulate, index)
+			return
+		}
+	} else if isLeaf(b.second) {
 		b.second.CharsAt(accumulate, index-fl-1)
+		return
+	}
+	var visited nodeIndexVisited
+	b.charsAtMemo(accumulate, index, &visited)
+}
+
+func (b *BlockBetween) charsAtMemo(accumulate *CharSet, index int, visited *nodeIndexVisited) {
+	if accumulate.IsFull() {
+		return
+	}
+	fl := b.first.NumLetters()
+	if index == fl {
+		accumulate.bits |= blockBit
+		return
+	}
+	if shouldMemoBlockBetween(b) {
+		if visited.seenOrAdd(nodeIndexKey{index: index, node: b}) {
+			return
+		}
+	}
+	if index < fl {
+		charsAtMemo(b.first, accumulate, index, visited)
+	} else {
+		charsAtMemo(b.second, accumulate, index-fl-1, visited)
 	}
 }
 
@@ -1339,7 +2276,7 @@ func (b *BlockBetween) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, in
 		prefCounts[0] = satAdd(prefCounts[0], b.prefPoss)
 		return
 	}
-	if index < fl {
+	if index < fl && isLeaf(b.first) {
 		var lc, lp [27]int64
 		b.first.CharCountsAt(&lc, &lp, index)
 		sMax := b.second.MaxPossibilities()
@@ -1354,18 +2291,75 @@ func (b *BlockBetween) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, in
 		}
 		return
 	}
-	var lc, lp [27]int64
-	b.second.CharCountsAt(&lc, &lp, index-fl-1)
-	fMax := b.first.MaxPossibilities()
-	fPref := b.first.PrefPossibilities()
-	for i := range 27 {
-		if lc[i] > 0 {
-			counts[i] = satAdd(counts[i], satMul(lc[i], fMax))
+	if index > fl && isLeaf(b.second) {
+		var lc, lp [27]int64
+		b.second.CharCountsAt(&lc, &lp, index-fl-1)
+		fMax := b.first.MaxPossibilities()
+		fPref := b.first.PrefPossibilities()
+		for i := range 27 {
+			if lc[i] > 0 {
+				counts[i] = satAdd(counts[i], satMul(lc[i], fMax))
+			}
+			if lp[i] > 0 && fPref > 0 {
+				prefCounts[i] = satAdd(prefCounts[i], satMul(lp[i], fPref))
+			}
 		}
-		if lp[i] > 0 && fPref > 0 {
-			prefCounts[i] = satAdd(prefCounts[i], satMul(lp[i], fPref))
+		return
+	}
+	memo := make(map[nodeIndexKey]*charCountsResult)
+	addCharCounts(counts, prefCounts, b.charCountsAtMemo(index, memo))
+}
+
+func (b *BlockBetween) charCountsAtMemo(index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	fl := b.first.NumLetters()
+	if index == fl {
+		res := new(charCountsResult)
+		res.counts[0] = b.maxPoss
+		res.prefCounts[0] = b.prefPoss
+		return res
+	}
+	cache := shouldMemoBlockBetween(b)
+	var key nodeIndexKey
+	if cache {
+		key = nodeIndexKey{index: index, node: b}
+		if res, ok := memo[key]; ok {
+			return res
 		}
 	}
+	res := new(charCountsResult)
+	if index < fl {
+		child := charCountsAtMemo(b.first, index, memo)
+		if child != nil {
+			sMax := b.second.MaxPossibilities()
+			sPref := b.second.PrefPossibilities()
+			for i := range 27 {
+				if child.counts[i] > 0 {
+					res.counts[i] = satMul(child.counts[i], sMax)
+				}
+				if child.prefCounts[i] > 0 && sPref > 0 {
+					res.prefCounts[i] = satMul(child.prefCounts[i], sPref)
+				}
+			}
+		}
+	} else {
+		child := charCountsAtMemo(b.second, index-fl-1, memo)
+		if child != nil {
+			fMax := b.first.MaxPossibilities()
+			fPref := b.first.PrefPossibilities()
+			for i := range 27 {
+				if child.counts[i] > 0 {
+					res.counts[i] = satMul(child.counts[i], fMax)
+				}
+				if child.prefCounts[i] > 0 && fPref > 0 {
+					res.prefCounts[i] = satMul(child.prefCounts[i], fPref)
+				}
+			}
+		}
+	}
+	if cache {
+		memo[key] = res
+	}
+	return res
 }
 
 func (b *BlockBetween) DefinitelyBlockedAt(index int) bool {
@@ -1406,9 +2400,45 @@ func (b *BlockBetween) FilterAny(constraint *CharSet, index int) PossibleLines {
 		return MakeImpossible(b.NumLetters())
 	}
 	if index < fl {
-		return b.build(b.first.FilterAny(constraint, index), b.second)
+		if isLeaf(b.first) {
+			return b.build(b.first.FilterAny(constraint, index), b.second)
+		}
+	} else if isLeaf(b.second) {
+		return b.build(b.first, b.second.FilterAny(constraint, index-fl-1))
 	}
-	return b.build(b.first, b.second.FilterAny(constraint, index-fl-1))
+	var memo nodeIndexMemo
+	return b.filterAnyMemo(constraint, index, &memo)
+}
+
+func (b *BlockBetween) filterAnyMemo(constraint *CharSet, index int, memo *nodeIndexMemo) PossibleLines {
+	if constraint.IsFull() {
+		return b
+	}
+	fl := b.first.NumLetters()
+	if index == fl {
+		if constraint.HasBlock() {
+			return b
+		}
+		return MakeImpossible(b.NumLetters())
+	}
+	cache := shouldMemoBlockBetween(b)
+	var key nodeIndexKey
+	if cache {
+		key = nodeIndexKey{index: index, node: b}
+		if res, ok := memo.get(key); ok {
+			return res
+		}
+	}
+	var res PossibleLines
+	if index < fl {
+		res = b.build(filterAnyMemo(b.first, constraint, index, memo), b.second)
+	} else {
+		res = b.build(b.first, filterAnyMemo(b.second, constraint, index-fl-1, memo))
+	}
+	if cache {
+		memo.put(key, res)
+	}
+	return res
 }
 
 func (b *BlockBetween) Filter(constraint rune, index int) PossibleLines {
@@ -1420,13 +2450,76 @@ func (b *BlockBetween) Filter(constraint rune, index int) PossibleLines {
 		return MakeImpossible(b.NumLetters())
 	}
 	if index < fl {
-		return b.build(b.first.Filter(constraint, index), b.second)
+		if isLeaf(b.first) {
+			return b.build(b.first.Filter(constraint, index), b.second)
+		}
+	} else if isLeaf(b.second) {
+		return b.build(b.first, b.second.Filter(constraint, index-fl-1))
 	}
-	return b.build(b.first, b.second.Filter(constraint, index-fl-1))
+	var memo nodeIndexMemo
+	return b.filterMemo(constraint, index, &memo)
+}
+
+func (b *BlockBetween) filterMemo(constraint rune, index int, memo *nodeIndexMemo) PossibleLines {
+	fl := b.first.NumLetters()
+	if index == fl {
+		if constraint == kBlocked {
+			return b
+		}
+		return MakeImpossible(b.NumLetters())
+	}
+	cache := shouldMemoBlockBetween(b)
+	var key nodeIndexKey
+	if cache {
+		key = nodeIndexKey{index: index, node: b}
+		if res, ok := memo.get(key); ok {
+			return res
+		}
+	}
+	var res PossibleLines
+	if index < fl {
+		res = b.build(filterMemo(b.first, constraint, index, memo), b.second)
+	} else {
+		res = b.build(b.first, filterMemo(b.second, constraint, index-fl-1, memo))
+	}
+	if cache {
+		memo.put(key, res)
+	}
+	return res
 }
 
 func (b *BlockBetween) RemoveWordOptions(words []string) PossibleLines {
-	return b.build(b.first.RemoveWordOptions(words), b.second.RemoveWordOptions(words))
+	if len(words) == 0 {
+		return b
+	}
+	if isLeaf(b.first) && isLeaf(b.second) {
+		return b.build(b.first.RemoveWordOptions(words), b.second.RemoveWordOptions(words))
+	}
+	var memo nodeMemo
+	return b.removeWordOptionsMemo(words, &memo)
+}
+
+func (b *BlockBetween) removeWordOptionsMemo(words []string, memo *nodeMemo) PossibleLines {
+	cache := shouldMemoBlockBetween(b)
+	if cache {
+		if res, ok := memo.get(b); ok {
+			return res
+		}
+	}
+	f := removeWordOptionsMemo(b.first, words, memo)
+	if isImpossible(f) {
+		res := MakeImpossible(b.NumLetters())
+		if cache {
+			memo.put(b, res)
+		}
+		return res
+	}
+	s := removeWordOptionsMemo(b.second, words, memo)
+	res := b.build(f, s)
+	if cache {
+		memo.put(b, res)
+	}
+	return res
 }
 
 func (b *BlockBetween) FirstOrNull() *ConcreteLine {
@@ -1599,11 +2692,23 @@ func (c *Compound) FilterMaxBlocks(maxBlocks int) PossibleLines {
 	if maxBlocks < c.minBlocks {
 		return MakeImpossible(c.numLetters)
 	}
+	var memo nodeBudgetMemo
+	return c.filterMaxBlocksMemo(maxBlocks, &memo)
+}
+
+func (c *Compound) filterMaxBlocksMemo(maxBlocks int, memo *nodeBudgetMemo) PossibleLines {
+	if maxBlocks < c.minBlocks {
+		return MakeImpossible(c.numLetters)
+	}
+	key := nodeBudgetKey{maxBlocks: maxBlocks, node: c}
+	if res, ok := memo.get(key); ok {
+		return res
+	}
 	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
-		f := p.FilterMaxBlocks(maxBlocks)
+		f := filterMaxBlocksMemo(p, maxBlocks, memo)
 		if !changed {
 			if f == p {
 				continue
@@ -1620,25 +2725,94 @@ func (c *Compound) FilterMaxBlocks(maxBlocks int) PossibleLines {
 			filtered = append(filtered, f)
 		}
 	}
+	var res PossibleLines
 	if !changed {
-		return c
+		res = c
+	} else {
+		res = MakeCompound(filtered, c.numLetters)
 	}
-	return MakeCompound(filtered, c.numLetters)
+	memo.put(key, res)
+	return res
 }
 
 func (c *Compound) CharsAt(accumulate *CharSet, index int) {
+	if accumulate.IsFull() {
+		return
+	}
+	start := 0
+	for start < len(c.possibilities) {
+		if accumulate.IsFull() {
+			return
+		}
+		switch n := c.possibilities[start].(type) {
+		case *Impossible:
+			start++
+			continue
+		case *Definite:
+			n.CharsAt(accumulate, index)
+			start++
+			continue
+		case *Words:
+			n.CharsAt(accumulate, index)
+			start++
+			continue
+		}
+		break
+	}
+	if start >= len(c.possibilities) || accumulate.IsFull() {
+		return
+	}
+	var visited nodeIndexVisited
+	for _, p := range c.possibilities[start:] {
+		if accumulate.IsFull() {
+			return
+		}
+		charsAtMemo(p, accumulate, index, &visited)
+	}
+}
+
+func (c *Compound) charsAtMemo(accumulate *CharSet, index int, visited *nodeIndexVisited) {
+	if accumulate.IsFull() {
+		return
+	}
+	if visited.seenOrAdd(nodeIndexKey{index: index, node: c}) {
+		return
+	}
 	for _, p := range c.possibilities {
 		if accumulate.IsFull() {
 			return
 		}
-		p.CharsAt(accumulate, index)
+		charsAtMemo(p, accumulate, index, visited)
 	}
 }
 
 func (c *Compound) CharCountsAt(counts *[27]int64, prefCounts *[27]int64, index int) {
-	for _, p := range c.possibilities {
-		p.CharCountsAt(counts, prefCounts, index)
+	memo := make(map[nodeIndexKey]*charCountsResult)
+	addCharCounts(counts, prefCounts, c.charCountsAtMemo(index, memo))
+}
+
+func (c *Compound) charCountsAtMemo(index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	key := nodeIndexKey{index: index, node: c}
+	if res, ok := memo[key]; ok {
+		return res
 	}
+	res := new(charCountsResult)
+	for _, p := range c.possibilities {
+		child := charCountsAtMemo(p, index, memo)
+		if child == nil {
+			continue
+		}
+		for i := range 27 {
+			if child.counts[i] > 0 {
+				res.counts[i] = satAdd(res.counts[i], child.counts[i])
+			}
+			if child.prefCounts[i] > 0 {
+				res.prefCounts[i] = satAdd(res.prefCounts[i], child.prefCounts[i])
+			}
+		}
+	}
+	memo[key] = res
+	return res
 }
 
 func (c *Compound) DefinitelyBlockedAt(index int) bool {
@@ -1658,11 +2832,23 @@ func (c *Compound) FilterAny(constraint *CharSet, index int) PossibleLines {
 	if constraint.IsFull() {
 		return c
 	}
+	var memo nodeIndexMemo
+	return c.filterAnyMemo(constraint, index, &memo)
+}
+
+func (c *Compound) filterAnyMemo(constraint *CharSet, index int, memo *nodeIndexMemo) PossibleLines {
+	if constraint.IsFull() {
+		return c
+	}
+	key := nodeIndexKey{index: index, node: c}
+	if res, ok := memo.get(key); ok {
+		return res
+	}
 	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
-		f := p.FilterAny(constraint, index)
+		f := filterAnyMemo(p, constraint, index, memo)
 		if !changed {
 			if f == p {
 				continue
@@ -1679,18 +2865,31 @@ func (c *Compound) FilterAny(constraint *CharSet, index int) PossibleLines {
 			filtered = append(filtered, f)
 		}
 	}
+	var res PossibleLines
 	if !changed {
-		return c
+		res = c
+	} else {
+		res = MakeCompound(filtered, c.numLetters)
 	}
-	return MakeCompound(filtered, c.numLetters)
+	memo.put(key, res)
+	return res
 }
 
 func (c *Compound) Filter(constraint rune, index int) PossibleLines {
+	var memo nodeIndexMemo
+	return c.filterMemo(constraint, index, &memo)
+}
+
+func (c *Compound) filterMemo(constraint rune, index int, memo *nodeIndexMemo) PossibleLines {
+	key := nodeIndexKey{index: index, node: c}
+	if res, ok := memo.get(key); ok {
+		return res
+	}
 	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
-		f := p.Filter(constraint, index)
+		f := filterMemo(p, constraint, index, memo)
 		if !changed {
 			if f == p {
 				continue
@@ -1707,18 +2906,33 @@ func (c *Compound) Filter(constraint rune, index int) PossibleLines {
 			filtered = append(filtered, f)
 		}
 	}
+	var res PossibleLines
 	if !changed {
-		return c
+		res = c
+	} else {
+		res = MakeCompound(filtered, c.numLetters)
 	}
-	return MakeCompound(filtered, c.numLetters)
+	memo.put(key, res)
+	return res
 }
 
 func (c *Compound) RemoveWordOptions(words []string) PossibleLines {
+	if len(words) == 0 {
+		return c
+	}
+	var memo nodeMemo
+	return c.removeWordOptionsMemo(words, &memo)
+}
+
+func (c *Compound) removeWordOptionsMemo(words []string, memo *nodeMemo) PossibleLines {
+	if res, ok := memo.get(c); ok {
+		return res
+	}
 	var stackBuf [32]PossibleLines
 	var filtered []PossibleLines
 	changed := false
 	for i, p := range c.possibilities {
-		f := p.RemoveWordOptions(words)
+		f := removeWordOptionsMemo(p, words, memo)
 		if !changed {
 			if f == p {
 				continue
@@ -1735,10 +2949,14 @@ func (c *Compound) RemoveWordOptions(words []string) PossibleLines {
 			filtered = append(filtered, f)
 		}
 	}
+	var res PossibleLines
 	if !changed {
-		return c
+		res = c
+	} else {
+		res = MakeCompound(filtered, c.numLetters)
 	}
-	return MakeCompound(filtered, c.numLetters)
+	memo.put(c, res)
+	return res
 }
 
 func (c *Compound) FirstOrNull() *ConcreteLine {
@@ -1896,4 +3114,14 @@ func (d *Definite) MakeChoice() ChoiceStep {
 
 func (d *Definite) String() string {
 	return fmt.Sprintf("Definite(%s)", d.line.String())
+}
+
+func (d *Definite) charCountsAtMemo(index int, memo map[nodeIndexKey]*charCountsResult) *charCountsResult {
+	res := new(charCountsResult)
+	b := int(d.line.Line[index] - minChar)
+	res.counts[b] = 1
+	if !d.obscure {
+		res.prefCounts[b] = 1
+	}
+	return res
 }

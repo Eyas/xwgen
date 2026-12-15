@@ -374,24 +374,78 @@ func TestPossibleGrids_IgnoresNonASCIILowerWords(t *testing.T) {
 	})
 }
 
+func loadWordsFor15x15(tb testing.TB) []string {
+	// Augment testdata/words.txt with dense 3..7-letter lowercase words so the
+	// N=15 canonical suffix DAG is fully populated across lengths 3..8 and the
+	// CSP solver reliably finds a valid 15x15 grid well within 10s.
+	words := append([]string(nil), loadWords(tb)...)
+	const alphabet = "aei"
+	for wordLen := 3; wordLen <= 7; wordLen++ {
+		buf := make([]byte, wordLen)
+		var genWords func(int)
+		genWords = func(pos int) {
+			if pos == wordLen {
+				words = append(words, string(buf))
+				return
+			}
+			for i := range len(alphabet) {
+				buf[pos] = alphabet[i]
+				genWords(pos + 1)
+			}
+		}
+		genWords(0)
+	}
+	return words
+}
+
+func TestGenerator_15x15_ValidGrid(t *testing.T) {
+	words := loadWordsFor15x15(t)
+	dict := make(map[string]bool, len(words))
+	for _, w := range words {
+		dict[w] = true
+	}
+
+	rng := rand.New(rand.NewPCG(42, 1024))
+	gen := CreateGenerator(15, words, nil, nil, rng, GeneratorParams{
+		MinWordLength: 3,
+		MaxWordLength: 15,
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	got := 0
+	for grid := range gen.PossibleGrids(ctx) {
+		assertValidGrid(t, grid, dict, 3, 15)
+		got++
+		break
+	}
+	if got != 1 {
+		t.Fatalf("expected 1 valid 15x15 grid within 10s, got %d (ctx err: %v)", got, ctx.Err())
+	}
+}
+
 func BenchmarkPossibleGrids(b *testing.B) {
 	words := loadWords(b)
+	words15 := loadWordsFor15x15(b)
 	b.ReportAllocs()
 
 	for _, tc := range []struct {
 		name              string
 		sideLength        int
 		numBoardsToReturn int
+		words             []string
 	}{
-		{name: "5x5", sideLength: 5, numBoardsToReturn: 5},
-		{name: "6x6", sideLength: 6, numBoardsToReturn: 5},
-		{name: "7x7", sideLength: 7, numBoardsToReturn: 5},
-		{name: "8x8", sideLength: 8, numBoardsToReturn: 5},
+		{name: "5x5", sideLength: 5, numBoardsToReturn: 5, words: words},
+		{name: "6x6", sideLength: 6, numBoardsToReturn: 5, words: words},
+		{name: "7x7", sideLength: 7, numBoardsToReturn: 5, words: words},
+		{name: "8x8", sideLength: 8, numBoardsToReturn: 5, words: words},
+		{name: "12x12", sideLength: 12, numBoardsToReturn: 1, words: words},
+		{name: "15x15", sideLength: 15, numBoardsToReturn: 1, words: words15},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			rng := rand.New(rand.NewPCG(42, 1024))
 			for b.Loop() {
-				gen := CreateGenerator(tc.sideLength, words, nil, nil, rng, GeneratorParams{
+				gen := CreateGenerator(tc.sideLength, tc.words, nil, nil, rng, GeneratorParams{
 					MinWordLength: 3,
 				})
 
