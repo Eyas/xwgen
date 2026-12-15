@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797345505282,
+  "lastUpdate": 1797350655772,
   "repoUrl": "https://github.com/Eyas/xwgen",
   "entries": {
     "Benchmark": [
@@ -2964,6 +2964,350 @@ window.BENCHMARK_DATA = {
             "value": 133433,
             "unit": "allocs/op",
             "extra": "100 times\n4 procs"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Eyas",
+            "username": "Eyas"
+          },
+          "committer": {
+            "name": "Eyas",
+            "username": "Eyas"
+          },
+          "id": "ebd9412d0719fc1d5de469a2e40e71327d0bf620",
+          "message": "Add per-operation pointer-keyed DAG memoization to PossibleLines",
+          "timestamp": "2026-09-09T19:51:30Z",
+          "url": "https://github.com/Eyas/xwgen/pull/11/commits/ebd9412d0719fc1d5de469a2e40e71327d0bf620"
+        },
+        "date": 1797350655428,
+        "tool": "go",
+        "benches": [
+          {
+            "name": "BenchmarkPossibleGrids/5x5 (github.com/Eyas/xwgen)",
+            "value": 1361844,
+            "unit": "ns/op\t         5.000 boards_returned\t  922398 B/op\t    8641 allocs/op",
+            "extra": "865 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/5x5 (github.com/Eyas/xwgen) - ns/op",
+            "value": 1361844,
+            "unit": "ns/op",
+            "extra": "865 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/5x5 (github.com/Eyas/xwgen) - boards_returned",
+            "value": 5,
+            "unit": "boards_returned",
+            "extra": "865 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/5x5 (github.com/Eyas/xwgen) - B/op",
+            "value": 922398,
+            "unit": "B/op",
+            "extra": "865 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/5x5 (github.com/Eyas/xwgen) - allocs/op",
+            "value": 8641,
+            "unit": "allocs/op",
+            "extra": "865 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/6x6 (github.com/Eyas/xwgen)",
+            "value": 34565596,
+            "unit": "ns/op\t         5.000 boards_returned\t15735477 B/op\t  238065 allocs/op",
+            "extra": "74 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/6x6 (github.com/Eyas/xwgen) - ns/op",
+            "value": 34565596,
+            "unit": "ns/op",
+            "extra": "74 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/6x6 (github.com/Eyas/xwgen) - boards_returned",
+            "value": 5,
+            "unit": "boards_returned",
+            "extra": "74 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/6x6 (github.com/Eyas/xwgen) - B/op",
+            "value": 15735477,
+            "unit": "B/op",
+            "extra": "74 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/6x6 (github.com/Eyas/xwgen) - allocs/op",
+            "value": 238065,
+            "unit": "allocs/op",
+            "extra": "74 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/7x7 (github.com/Eyas/xwgen)",
+            "value": 18632929,
+            "unit": "ns/op\t         5.000 boards_returned\t 7921279 B/op\t  113546 allocs/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/7x7 (github.com/Eyas/xwgen) - ns/op",
+            "value": 18632929,
+            "unit": "ns/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/7x7 (github.com/Eyas/xwgen) - boards_returned",
+            "value": 5,
+            "unit": "boards_returned",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/7x7 (github.com/Eyas/xwgen) - B/op",
+            "value": 7921279,
+            "unit": "B/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/7x7 (github.com/Eyas/xwgen) - allocs/op",
+            "value": 113546,
+            "unit": "allocs/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/8x8 (github.com/Eyas/xwgen)",
+            "value": 28292836,
+            "unit": "ns/op\t         5.000 boards_returned\t11303392 B/op\t  166048 allocs/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/8x8 (github.com/Eyas/xwgen) - ns/op",
+            "value": 28292836,
+            "unit": "ns/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/8x8 (github.com/Eyas/xwgen) - boards_returned",
+            "value": 5,
+            "unit": "boards_returned",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/8x8 (github.com/Eyas/xwgen) - B/op",
+            "value": 11303392,
+            "unit": "B/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/8x8 (github.com/Eyas/xwgen) - allocs/op",
+            "value": 166048,
+            "unit": "allocs/op",
+            "extra": "100 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/12x12 (github.com/Eyas/xwgen)",
+            "value": 1276939813,
+            "unit": "ns/op\t         1.000 boards_returned\t441862664 B/op\t 6258319 allocs/op",
+            "extra": "1 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/12x12 (github.com/Eyas/xwgen) - ns/op",
+            "value": 1276939813,
+            "unit": "ns/op",
+            "extra": "1 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/12x12 (github.com/Eyas/xwgen) - boards_returned",
+            "value": 1,
+            "unit": "boards_returned",
+            "extra": "1 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/12x12 (github.com/Eyas/xwgen) - B/op",
+            "value": 441862664,
+            "unit": "B/op",
+            "extra": "1 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/12x12 (github.com/Eyas/xwgen) - allocs/op",
+            "value": 6258319,
+            "unit": "allocs/op",
+            "extra": "1 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/15x15 (github.com/Eyas/xwgen)",
+            "value": 468857429,
+            "unit": "ns/op\t         1.000 boards_returned\t140343088 B/op\t 1635630 allocs/op",
+            "extra": "3 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/15x15 (github.com/Eyas/xwgen) - ns/op",
+            "value": 468857429,
+            "unit": "ns/op",
+            "extra": "3 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/15x15 (github.com/Eyas/xwgen) - boards_returned",
+            "value": 1,
+            "unit": "boards_returned",
+            "extra": "3 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/15x15 (github.com/Eyas/xwgen) - B/op",
+            "value": 140343088,
+            "unit": "B/op",
+            "extra": "3 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleGrids/15x15 (github.com/Eyas/xwgen) - allocs/op",
+            "value": 1635630,
+            "unit": "allocs/op",
+            "extra": "3 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/RemoveWordOptions (github.com/Eyas/xwgen/pkg/primitives)",
+            "value": 7459,
+            "unit": "ns/op\t    8976 B/op\t     119 allocs/op",
+            "extra": "158308 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/RemoveWordOptions (github.com/Eyas/xwgen/pkg/primitives) - ns/op",
+            "value": 7459,
+            "unit": "ns/op",
+            "extra": "158308 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/RemoveWordOptions (github.com/Eyas/xwgen/pkg/primitives) - B/op",
+            "value": 8976,
+            "unit": "B/op",
+            "extra": "158308 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/RemoveWordOptions (github.com/Eyas/xwgen/pkg/primitives) - allocs/op",
+            "value": 119,
+            "unit": "allocs/op",
+            "extra": "158308 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/Filter (github.com/Eyas/xwgen/pkg/primitives)",
+            "value": 4532,
+            "unit": "ns/op\t    1656 B/op\t      29 allocs/op",
+            "extra": "262822 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/Filter (github.com/Eyas/xwgen/pkg/primitives) - ns/op",
+            "value": 4532,
+            "unit": "ns/op",
+            "extra": "262822 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/Filter (github.com/Eyas/xwgen/pkg/primitives) - B/op",
+            "value": 1656,
+            "unit": "B/op",
+            "extra": "262822 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/Filter (github.com/Eyas/xwgen/pkg/primitives) - allocs/op",
+            "value": 29,
+            "unit": "allocs/op",
+            "extra": "262822 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterAny (github.com/Eyas/xwgen/pkg/primitives)",
+            "value": 7867,
+            "unit": "ns/op\t    7472 B/op\t     119 allocs/op",
+            "extra": "151069 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterAny (github.com/Eyas/xwgen/pkg/primitives) - ns/op",
+            "value": 7867,
+            "unit": "ns/op",
+            "extra": "151069 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterAny (github.com/Eyas/xwgen/pkg/primitives) - B/op",
+            "value": 7472,
+            "unit": "B/op",
+            "extra": "151069 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterAny (github.com/Eyas/xwgen/pkg/primitives) - allocs/op",
+            "value": 119,
+            "unit": "allocs/op",
+            "extra": "151069 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterMaxBlocks (github.com/Eyas/xwgen/pkg/primitives)",
+            "value": 8941,
+            "unit": "ns/op\t    9808 B/op\t      77 allocs/op",
+            "extra": "136464 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterMaxBlocks (github.com/Eyas/xwgen/pkg/primitives) - ns/op",
+            "value": 8941,
+            "unit": "ns/op",
+            "extra": "136464 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterMaxBlocks (github.com/Eyas/xwgen/pkg/primitives) - B/op",
+            "value": 9808,
+            "unit": "B/op",
+            "extra": "136464 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/FilterMaxBlocks (github.com/Eyas/xwgen/pkg/primitives) - allocs/op",
+            "value": 77,
+            "unit": "allocs/op",
+            "extra": "136464 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharsAt (github.com/Eyas/xwgen/pkg/primitives)",
+            "value": 960.7,
+            "unit": "ns/op\t       4 B/op\t       1 allocs/op",
+            "extra": "1251568 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharsAt (github.com/Eyas/xwgen/pkg/primitives) - ns/op",
+            "value": 960.7,
+            "unit": "ns/op",
+            "extra": "1251568 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharsAt (github.com/Eyas/xwgen/pkg/primitives) - B/op",
+            "value": 4,
+            "unit": "B/op",
+            "extra": "1251568 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharsAt (github.com/Eyas/xwgen/pkg/primitives) - allocs/op",
+            "value": 1,
+            "unit": "allocs/op",
+            "extra": "1251568 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharCountsAt (github.com/Eyas/xwgen/pkg/primitives)",
+            "value": 24143,
+            "unit": "ns/op\t   66824 B/op\t     138 allocs/op",
+            "extra": "49254 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharCountsAt (github.com/Eyas/xwgen/pkg/primitives) - ns/op",
+            "value": 24143,
+            "unit": "ns/op",
+            "extra": "49254 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharCountsAt (github.com/Eyas/xwgen/pkg/primitives) - B/op",
+            "value": 66824,
+            "unit": "B/op",
+            "extra": "49254 times\n4 procs"
+          },
+          {
+            "name": "BenchmarkPossibleLines_DAG15/CharCountsAt (github.com/Eyas/xwgen/pkg/primitives) - allocs/op",
+            "value": 138,
+            "unit": "allocs/op",
+            "extra": "49254 times\n4 procs"
           }
         ]
       }
